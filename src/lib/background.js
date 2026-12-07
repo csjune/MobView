@@ -582,15 +582,15 @@ var core = {
       "removeSite": function (e) {
         return core.serial(async function () {
           const target = e ? core.normalizeHostname(e.site) : "";
-          if (!target) return;
+          if (!target) return {"ok": false};
           const sites = config.sites;
           const nextSites = sites.filter(function (site) {
             return core.normalizeHostname(site) !== target;
           });
-          if (nextSites.length === sites.length) return;
-          if (await core.commitSites(nextSites)) {
-            await core.clearSiteStorage(target);
-          }
+          if (nextSites.length === sites.length) return {"ok": false};
+          if (!(await core.commitSites(nextSites))) return {"ok": false};
+          await core.clearSiteStorage(target);
+          return {"ok": true};
         });
       }
     },

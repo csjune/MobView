@@ -275,13 +275,18 @@ var options = (function () {
           button.textContent = "Remove";
           button.setAttribute("aria-label", "Remove " + site);
           button.addEventListener("click", function () {
-            pendingRemoval = {
+            const removal = {
               "site": site,
               "index": idx,
               "button": button,
               "hadFocus": document.activeElement === button
             };
-            background.send("removeSite", {"site": site});
+            pendingRemoval = removal;
+            background.send("removeSite", {"site": site}, function (err, resp) {
+              if ((err || !resp || !resp.ok) && pendingRemoval === removal) {
+                pendingRemoval = null;
+              }
+            });
           });
           /*  */
           li.append(span, button);
@@ -370,13 +375,13 @@ var options = (function () {
               settled = true;
               addButton.disabled = false;
               if (err || !resp || !resp.ok) {
-                let msg = invalidSiteMsg;
-                if (resp && resp.reason === "duplicate" && resp.site) {
+                let msg = "Error: Could not add site.";
+                if (resp && resp.reason === "invalid") {
+                  msg = invalidSiteMsg;
+                } else if (resp && resp.reason === "duplicate" && resp.site) {
                   msg = "Error: " + resp.site + " is already in the list.";
                 } else if (resp && resp.reason === "covered" && resp.site && resp.by) {
                   msg = "Error: " + resp.site + " is already covered by " + resp.by + ".";
-                } else if (resp && resp.reason === "apply") {
-                  msg = "Error: Could not add site.";
                 }
                 setInvalid(siteInput, true, true, msg);
                 if (typeof siteInput.focus === "function") siteInput.focus();

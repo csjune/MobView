@@ -80,29 +80,51 @@ function navigatorValues(navigator) {
   return values;
 }
 
-test("storage script writes the default user-agent to sessionStorage, purges localStorage, and emits CustomEvent", async () => {
+function attachHandshakeListener(window) {
+  const events = [];
+  const leakedPublic = [];
+  window.addEventListener("mobview-useragent", (event) => leakedPublic.push(event.detail), true);
+  window.addEventListener("mobview-channel", (event) => {
+    const ch = event.detail;
+    if (typeof ch !== "string" || !ch) return;
+    event.preventDefault();
+    window.addEventListener(ch, (uaEvent) => events.push(uaEvent.detail), true);
+  }, true);
+  return {events, leakedPublic};
+}
+
+test("storage script writes the default user-agent to sessionStorage, purges localStorage, and uses private channel only", async () => {
   const {chrome, context, storageScript} = await registeredScripts({});
   const sessionStorage = fakeStorage();
   const localStorage = fakeStorage({"mobview-useragent": "Stale-UA"});
   const window = createWindow();
-  const events = [];
-  window.addEventListener("mobview-useragent", (event) => events.push(event.detail), true);
+  const leakedPublic = [];
+  window.addEventListener("mobview-useragent", (event) => leakedPublic.push(event.detail), true);
 
   runContentScript(storageScript, {chrome, sessionStorage, localStorage, window});
   await settle();
 
   assert.equal(sessionStorage.items["mobview-useragent"], context.defaults.useragent);
   assert.equal("mobview-useragent" in localStorage.items, false);
+  assert.deepEqual(leakedPublic, []);
+
+  const events = [];
+  window.addEventListener("mobview-channel", (event) => {
+    event.preventDefault();
+    window.addEventListener(event.detail, (uaEvent) => events.push(uaEvent.detail), true);
+  }, true);
+  window.dispatchEvent(new window.CustomEvent("mobview-ready"));
+
   assert.deepEqual(events, [context.defaults.useragent]);
+  assert.deepEqual(leakedPublic, []);
 });
 
-test("storage script writes a custom user-agent to sessionStorage, purges localStorage, and emits CustomEvent", async () => {
+test("storage script writes a custom user-agent to sessionStorage, purges localStorage, and delivers via handshake channel", async () => {
   const {chrome, storageScript} = await registeredScripts({useragent: "UA2"});
   const sessionStorage = fakeStorage();
   const localStorage = fakeStorage({"mobview-useragent": "Stale-UA"});
   const window = createWindow();
-  const events = [];
-  window.addEventListener("mobview-useragent", (event) => events.push(event.detail), true);
+  const {events, leakedPublic} = attachHandshakeListener(window);
 
   runContentScript(storageScript, {chrome, sessionStorage, localStorage, window});
   await settle();
@@ -110,6 +132,7 @@ test("storage script writes a custom user-agent to sessionStorage, purges localS
   assert.equal(sessionStorage.items["mobview-useragent"], "UA2");
   assert.equal("mobview-useragent" in localStorage.items, false);
   assert.deepEqual(events, ["UA2"]);
+  assert.deepEqual(leakedPublic, []);
 });
 
 test("storage script sanitizes non-ASCII, control-char, and multiline UA in chrome.storage.local", async () => {
@@ -118,22 +141,21 @@ test("storage script sanitizes non-ASCII, control-char, and multiline UA in chro
     const sessionStorage = fakeStorage();
     const localStorage = fakeStorage();
     const window = createWindow();
-    const events = [];
-    window.addEventListener("mobview-useragent", (event) => events.push(event.detail), true);
+    const {events, leakedPublic} = attachHandshakeListener(window);
 
     runContentScript(storageScript, {chrome, sessionStorage, localStorage, window});
     await settle();
 
     assert.equal(sessionStorage.items["mobview-useragent"], context.defaults.useragent);
     assert.deepEqual(events, [context.defaults.useragent]);
+    assert.deepEqual(leakedPublic, []);
   }
 
   const {chrome, storageScript} = await registeredScripts({useragent: "Mozilla/5.0\r\n(Android 15)\tMobile"});
   const sessionStorage = fakeStorage();
   const localStorage = fakeStorage();
   const window = createWindow();
-  const events = [];
-  window.addEventListener("mobview-useragent", (event) => events.push(event.detail), true);
+  const {events, leakedPublic} = attachHandshakeListener(window);
 
   runContentScript(storageScript, {chrome, sessionStorage, localStorage, window});
   await settle();
@@ -141,6 +163,7 @@ test("storage script sanitizes non-ASCII, control-char, and multiline UA in chro
   const stored = sessionStorage.items["mobview-useragent"];
   assert.equal(stored, "Mozilla/5.0 (Android 15) Mobile");
   assert.deepEqual(events, ["Mozilla/5.0 (Android 15) Mobile"]);
+  assert.deepEqual(leakedPublic, []);
 });
 
 test("page script hides CustomEvent from bubble listeners and keeps UA in a private closure", async () => {

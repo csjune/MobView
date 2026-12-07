@@ -1627,3 +1627,98 @@ test("site add form guards against double submit while in flight and IME composi
   assert.equal(announcer.textContent, "Added naver.com.");
   assert.equal(pendingTimers.size, 0);
 });
+
+test("addSite IPC failures show generic apply error and failed removeSite clears pendingRemoval", async (t) => {
+  const timers = createDeterministicTimers();
+  let failNextAddSiteRuntimeError = false;
+  let returnBareFalseAddSite = false;
+
+  const {chrome, state, document} = await loadOptions(
+    {
+      storage: {sites: ["naver.com", "daum.net"]},
+      tabs: [{id: 1, url: "https://www.naver.com/"}]
+    },
+    {
+      t,
+      timers,
+      setupChrome(chromeObj) {
+        const origSendMessage = chromeObj.runtime.sendMessage.bind(chromeObj.runtime);
+        chromeObj.runtime.sendMessage = (message, optionsOrCallback, maybeCallback, sender) => {
+          const cb = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
+          if (message && message.path === "options-to-background" && message.method === "addSite") {
+            if (failNextAddSiteRuntimeError) {
+              failNextAddSiteRuntimeError = false;
+              chromeObj.runtime.lastError = {message: "Could not establish connection."};
+              if (typeof cb === "function") cb(undefined);
+              chromeObj.runtime.lastError = null;
+              return Promise.resolve();
+            }
+            if (returnBareFalseAddSite) {
+              returnBareFalseAddSite = false;
+              if (typeof cb === "function") cb({ok: false});
+              return Promise.resolve({ok: false});
+            }
+          }
+          return origSendMessage(message, optionsOrCallback, maybeCallback, sender);
+        };
+      }
+    }
+  );
+
+  const addForm = document.getElementById("add-site-form");
+  const siteInput = document.getElementById("site-input");
+  const addButton = document.getElementById("add-site");
+  const siteError = document.getElementById("site-error");
+  const announcer = document.getElementById("status-announcer");
+  const sitesUl = document.getElementById("sites");
+
+  /* 1. runtime.lastError on addSite must show generic failure message, not invalid URL message */
+  failNextAddSiteRuntimeError = true;
+  siteInput.value = "example.com";
+  addForm.submit();
+  await settle();
+  timers.tick(500);
+
+  assert.equal(addButton.disabled, false);
+  assert.equal(siteInput.value, "example.com");
+  assert.equal(siteInput.getAttribute("aria-invalid"), "true");
+  assert.equal(siteError.hidden, false);
+  assert.equal(siteError.textContent, "Error: Could not add site.");
+  assert.equal(announcer.textContent, "Error: Could not add site.");
+
+  /* 2. Bare {ok: false} response (e.g. storage.load failure) also shows generic failure message */
+  siteInput.input();
+  returnBareFalseAddSite = true;
+  siteInput.value = "example.org";
+  addForm.submit();
+  await settle();
+  timers.tick(500);
+
+  assert.equal(addButton.disabled, false);
+  assert.equal(siteInput.value, "example.org");
+  assert.equal(siteInput.getAttribute("aria-invalid"), "true");
+  assert.equal(siteError.textContent, "Error: Could not add site.");
+  assert.equal(announcer.textContent, "Error: Could not add site.");
+
+  /* 3. Failed removeSite clears pendingRemoval so later toolbar toggle doesn't announce or steal focus */
+  siteInput.input();
+  assert.equal(announcer.textContent, "");
+  state.storageWriteError = {message: "QuotaExceeded"};
+  const naverRemoveBtn = sitesUl.children[0].children[1];
+  naverRemoveBtn.focus();
+  naverRemoveBtn.click();
+  await settle();
+  state.storageWriteError = null;
+
+  assert.deepEqual(state.storage.sites, ["naver.com", "daum.net"]);
+  assert.equal(announcer.textContent, "");
+
+  document.activeElement = document.body;
+  chrome.action.onClicked.fire(state.tabs[0]);
+  await settle();
+
+  assert.deepEqual(state.storage.sites, ["daum.net"]);
+  assert.equal(announcer.textContent, "");
+  assert.equal(document.activeElement, document.body);
+  assert.equal(timers.pendingCount(), 0);
+});

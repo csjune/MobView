@@ -111,8 +111,6 @@
     resolvedUA = ua;
     if (handshaked) {
       dispatchChannelEvent(channel, ua, false);
-    } else {
-      dispatchChannelEvent("mobview-useragent", ua, false);
     }
   };
   /*  */
