@@ -27,9 +27,13 @@ function sharedExtensionFiles(dir, targetManifest) {
   return files;
 }
 
-test("package.json specifies version matching manifest.json and Node engines >=20.0.0", () => {
+test("package and lockfile versions match the extension manifest and Node engines require >=20.19.0", () => {
+  const lock = JSON.parse(fs.readFileSync(path.join(ROOT, "package-lock.json"), "utf8"));
   assert.equal(pkg.version, manifest.version);
-  assert.equal(pkg.engines && pkg.engines.node, ">=20.0.0");
+  assert.equal(lock.version, manifest.version);
+  assert.equal(lock.packages[""].version, manifest.version);
+  assert.equal(pkg.engines && pkg.engines.node, ">=20.19.0");
+  assert.equal(lock.packages[""].engines && lock.packages[""].engines.node, ">=20.19.0");
 });
 
 test("manifest.json has required MV3, Gecko, permission, and options_ui fields without contextMenus", () => {

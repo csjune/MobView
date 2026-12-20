@@ -138,6 +138,10 @@ function createDocument() {
   const doc = {
     activeElement: null,
     visibilityState: "visible",
+    _hasFocus: null,
+    hasFocus() {
+      return doc._hasFocus !== null ? doc._hasFocus : doc.visibilityState !== "hidden";
+    },
     elements: null,
     _listeners: docListeners,
     createElement(tagName) {
@@ -1154,8 +1158,14 @@ test("failed useragent IPC ({ok: false} on storage.load failure) does not perman
   assert.deepEqual(responses, [{ok: false}]);
   assert.equal(sentToOptions.filter((m) => m.method === "settings").length, 0);
   assert.equal(state.storage.useragent, "Prev-UA");
+  assert.equal(useragentEl.getAttribute("aria-invalid"), "true");
+  assert.equal(errorEl.hidden, false);
+  assert.equal(errorEl.textContent, "Error: Could not apply User-Agent string.");
+  timers.tick(500);
+  assert.equal(announcer.textContent, "Error: Could not apply User-Agent string.");
 
   /* Verify callback cleared pendingRequestId so unkeyed background useragentInvalid is not dropped */
+  useragentEl.setAttribute("aria-invalid", "false");
   chrome.runtime.onMessage.fire({
     path: "background-to-options",
     method: "useragentInvalid",
@@ -1626,4 +1636,325 @@ test("site add form guards against double submit while in flight and IME composi
   assert.equal(document.getElementById("sites").children.length, 2);
   assert.equal(announcer.textContent, "Added naver.com.");
   assert.equal(pendingTimers.size, 0);
+});
+
+test("addSite IPC failures show generic apply error and failed removeSite clears pendingRemoval", async (t) => {
+  const timers = createDeterministicTimers();
+  let failNextAddSiteRuntimeError = false;
+  let returnBareFalseAddSite = false;
+
+  const {chrome, state, document} = await loadOptions(
+    {
+      storage: {sites: ["naver.com", "daum.net"]},
+      tabs: [{id: 1, url: "https://www.naver.com/"}]
+    },
+    {
+      t,
+      timers,
+      setupChrome(chromeObj) {
+        const origSendMessage = chromeObj.runtime.sendMessage.bind(chromeObj.runtime);
+        chromeObj.runtime.sendMessage = (message, optionsOrCallback, maybeCallback, sender) => {
+          const cb = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
+          if (message && message.path === "options-to-background" && message.method === "addSite") {
+            if (failNextAddSiteRuntimeError) {
+              failNextAddSiteRuntimeError = false;
+              chromeObj.runtime.lastError = {message: "Could not establish connection."};
+              if (typeof cb === "function") cb(undefined);
+              chromeObj.runtime.lastError = null;
+              return Promise.resolve();
+            }
+            if (returnBareFalseAddSite) {
+              returnBareFalseAddSite = false;
+              if (typeof cb === "function") cb({ok: false});
+              return Promise.resolve({ok: false});
+            }
+          }
+          return origSendMessage(message, optionsOrCallback, maybeCallback, sender);
+        };
+      }
+    }
+  );
+
+  const addForm = document.getElementById("add-site-form");
+  const siteInput = document.getElementById("site-input");
+  const addButton = document.getElementById("add-site");
+  const siteError = document.getElementById("site-error");
+  const announcer = document.getElementById("status-announcer");
+  const sitesUl = document.getElementById("sites");
+
+  /* 1. runtime.lastError on addSite must show generic failure message, not invalid URL message */
+  failNextAddSiteRuntimeError = true;
+  siteInput.value = "example.com";
+  addForm.submit();
+  await settle();
+  timers.tick(500);
+
+  assert.equal(addButton.disabled, false);
+  assert.equal(siteInput.value, "example.com");
+  assert.equal(siteInput.getAttribute("aria-invalid"), "true");
+  assert.equal(siteError.hidden, false);
+  assert.equal(siteError.textContent, "Error: Could not add site.");
+  assert.equal(announcer.textContent, "Error: Could not add site.");
+
+  /* 2. Bare {ok: false} response (e.g. storage.load failure) also shows generic failure message */
+  siteInput.input();
+  returnBareFalseAddSite = true;
+  siteInput.value = "example.org";
+  addForm.submit();
+  await settle();
+  timers.tick(500);
+
+  assert.equal(addButton.disabled, false);
+  assert.equal(siteInput.value, "example.org");
+  assert.equal(siteInput.getAttribute("aria-invalid"), "true");
+  assert.equal(siteError.textContent, "Error: Could not add site.");
+  assert.equal(announcer.textContent, "Error: Could not add site.");
+
+  /* 3. Failed removeSite clears pendingRemoval so later toolbar toggle doesn't announce or steal focus */
+  siteInput.input();
+  assert.equal(announcer.textContent, "");
+  state.storageWriteError = {message: "QuotaExceeded"};
+  const naverRemoveBtn = sitesUl.children[0].children[1];
+  naverRemoveBtn.focus();
+  naverRemoveBtn.click();
+  await settle();
+  state.storageWriteError = null;
+
+  assert.deepEqual(state.storage.sites, ["naver.com", "daum.net"]);
+  assert.equal(announcer.textContent, "");
+
+  document.activeElement = document.body;
+  chrome.action.onClicked.fire(state.tabs[0]);
+  await settle();
+
+  assert.deepEqual(state.storage.sites, ["daum.net"]);
+  assert.equal(announcer.textContent, "");
+  assert.equal(document.activeElement, document.body);
+  assert.equal(timers.pendingCount(), 0);
+});
+
+test("options handles multi-tab lastSent/hidden focus, addSite in-flight edits, bypassCache sync/rollback, useragent IPC error, and IME debounce", async (t) => {
+  const timers = createDeterministicTimers();
+  const {chrome, state} = loadBackground({
+    storage: {sites: ["naver.com"], useragent: "UA-1", bypassCache: true}
+  });
+
+  const heldAddSite = [];
+  let holdNextAddSite = false;
+  let failNextUserAgentRuntimeError = false;
+  const origSendMessage = chrome.runtime.sendMessage.bind(chrome.runtime);
+  chrome.runtime.sendMessage = (message, optionsOrCallback, maybeCallback, sender) => {
+    const cb = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
+    if (message && message.path === "options-to-background") {
+      if (message.method === "addSite" && holdNextAddSite) {
+        holdNextAddSite = false;
+        return new Promise((resolve) => {
+          heldAddSite.push(() => origSendMessage(message, optionsOrCallback, maybeCallback, sender).then(resolve));
+        });
+      }
+      if (message.method === "useragent" && failNextUserAgentRuntimeError) {
+        failNextUserAgentRuntimeError = false;
+        chrome.runtime.lastError = {message: "Extension context invalidated."};
+        if (typeof cb === "function") cb(undefined);
+        chrome.runtime.lastError = null;
+        return Promise.resolve();
+      }
+    }
+    return origSendMessage(message, optionsOrCallback, maybeCallback, sender);
+  };
+
+  const tabA = mountOptionsPage(chrome, {t, timers});
+  const tabB = mountOptionsPage(chrome, {t, timers});
+  await settle();
+
+  const uaA = tabA.document.getElementById("useragent");
+  const errA = tabA.document.getElementById("useragent-error");
+  const annA = tabA.document.getElementById("status-announcer");
+  const bypassA = tabA.document.getElementById("bypass-cache");
+  const uaB = tabB.document.getElementById("useragent");
+  const bypassB = tabB.document.getElementById("bypass-cache");
+  assert.equal(uaA.value, "UA-1");
+  assert.equal(uaB.value, "UA-1");
+
+  /* 1. Multi-tab stale lastSent: Tab A edits draft while Tab B saves UA-2 -> Tab A reverting to UA-1 still saves */
+  uaA.focus();
+  uaA.value = "UA-draft";
+  uaA.input();
+
+  uaB.focus();
+  uaB.value = "UA-2";
+  uaB.input();
+  uaB.keydown({key: "Enter", isComposing: false});
+  await settle();
+  assert.equal(state.storage.useragent, "UA-2");
+  assert.equal(uaA.value, "UA-draft");
+
+  uaA.value = "UA-1";
+  uaA.input();
+  uaA.keydown({key: "Enter", isComposing: false});
+  await settle();
+  assert.equal(state.storage.useragent, "UA-1");
+  assert.equal(uaA.value, "UA-1");
+
+  /* 2. Hidden-tab activeElement: Tab A keeps cursor in #useragent while hidden -> Tab B save updates Tab A */
+  uaA.focus();
+  tabA.document.visibilityState = "hidden";
+  assert.equal(tabA.document.activeElement, uaA);
+  assert.equal(tabA.document.hasFocus(), false);
+
+  uaB.focus();
+  uaB.value = "UA-3";
+  uaB.input();
+  uaB.keydown({key: "Enter", isComposing: false});
+  await settle();
+  assert.equal(state.storage.useragent, "UA-3");
+  assert.equal(uaA.value, "UA-3");
+  tabA.document.visibilityState = "visible";
+
+  /* 3. addSite in-flight: typing a new URL or moving focus is preserved on both success and failure */
+  const formA = tabA.document.getElementById("add-site-form");
+  const siteInputA = tabA.document.getElementById("site-input");
+  const siteErrA = tabA.document.getElementById("site-error");
+
+  holdNextAddSite = true;
+  siteInputA.focus();
+  siteInputA.value = "daum.net";
+  formA.submit();
+  siteInputA.value = "example.com";
+  siteInputA.input();
+  await heldAddSite.shift()();
+  await settle();
+  assert.deepEqual(state.storage.sites, ["naver.com", "daum.net"]);
+  assert.equal(siteInputA.value, "example.com");
+
+  holdNextAddSite = true;
+  siteInputA.focus();
+  siteInputA.value = "javascript:bad";
+  formA.submit();
+  siteInputA.value = "example.org";
+  siteInputA.input();
+  uaA.focus();
+  await heldAddSite.shift()();
+  await settle();
+  assert.equal(siteInputA.value, "example.org");
+  assert.equal(siteInputA.getAttribute("aria-invalid"), "false");
+  assert.equal(siteErrA.hidden, true);
+  assert.equal(tabA.document.activeElement, uaA);
+
+  /* 4. useragent IPC runtime.lastError shows inline error and schedules announcement */
+  failNextUserAgentRuntimeError = true;
+  uaA.focus();
+  uaA.value = "UA-4";
+  uaA.input();
+  uaA.keydown({key: "Enter", isComposing: false});
+  await settle();
+  timers.tick(500);
+  assert.equal(uaA.getAttribute("aria-invalid"), "true");
+  assert.equal(errA.hidden, false);
+  assert.equal(errA.textContent, "Error: Could not apply User-Agent string.");
+  assert.equal(annA.textContent, "Error: Could not apply User-Agent string.");
+
+  /* 5. bypassCache syncs across tabs and reverts on storage write failure */
+  bypassA.checked = false;
+  bypassA.change();
+  await settle();
+  assert.equal(state.storage.bypassCache, false);
+  assert.equal(bypassB.checked, false);
+
+  state.storageWriteError = {message: "QuotaExceeded"};
+  bypassA.checked = true;
+  bypassA.change();
+  await settle();
+  state.storageWriteError = null;
+  assert.equal(state.storage.bypassCache, false);
+  assert.equal(bypassA.checked, false);
+
+  /* 6. #useragent IME composition suppresses 300ms debounce until compositionend */
+  uaB.focus();
+  uaB.dispatch("compositionstart");
+  uaB.value = "nihon";
+  uaB.input();
+  timers.tick(500);
+  await settle();
+  assert.equal(state.storage.useragent, "UA-3");
+
+  uaB.value = "UA-IME-Done";
+  uaB.dispatch("compositionend");
+  timers.tick(300);
+  await settle();
+  assert.equal(state.storage.useragent, "UA-IME-Done");
+  assert.equal(timers.pendingCount(), 0);
+});
+
+test("a clean focused textarea never commits its stale display after another tab saves", async (t) => {
+  const timers = createDeterministicTimers();
+  const {chrome, state} = loadBackground({storage: {useragent: "First"}});
+  const tab = mountOptionsPage(chrome, {t, timers});
+  const other = mountOptionsPage(chrome, {t, timers});
+  await settle();
+  const field = tab.document.getElementById("useragent");
+  const remote = other.document.getElementById("useragent");
+  const save = async (value) => {
+    remote.value = value;
+    remote.input();
+    remote.change();
+    field.focus();
+    await settle();
+    assert.equal(state.storage.useragent, value);
+  };
+
+  await save("Second");
+  await save("Third");
+  assert.equal(field.value, "First");
+  field.blur();
+  await settle();
+  assert.equal(field.value, "Third");
+  assert.equal(state.storage.useragent, "Third");
+
+  await save("Fourth");
+  tab.document.visibilityState = "hidden";
+  tab.document.dispatch("visibilitychange");
+  tab.window.dispatch("pagehide");
+  await settle();
+  assert.equal(field.value, "Fourth");
+  assert.equal(state.storage.useragent, "Fourth");
+
+  /* A real edit after a remote update must not be mistaken for the stale display. */
+  tab.document.visibilityState = "visible";
+  await save("Fifth");
+  field.value = "New draft";
+  field.input();
+  field.value = "Fourth";
+  field.input();
+  field.blur();
+  await settle();
+  assert.equal(state.storage.useragent, "Fourth");
+});
+
+test("IME composition blocks change, blur, tab hiding and pagehide until the final input", async (t) => {
+  const timers = createDeterministicTimers();
+  const sentMessages = [];
+  const {state, document, window} = await loadOptions({storage: {useragent: "Saved"}}, {t, timers, sentMessages});
+  const ua = document.getElementById("useragent");
+  ua.focus();
+  ua.dispatch("compositionstart");
+  ua.value = "intermediate";
+  ua.dispatch("input", {isComposing: true});
+  ua.change();
+  ua.blur();
+  document.visibilityState = "hidden";
+  document.dispatch("visibilitychange");
+  window.dispatch("pagehide");
+  timers.tick(500);
+  await settle();
+  assert.equal(state.storage.useragent, "Saved");
+  assert.equal(sentMessages.filter((m) => m.method === "useragent").length, 0);
+  document.visibilityState = "visible";
+  ua.value = "Final";
+  ua.dispatch("compositionend");
+  ua.input();
+  timers.tick(300);
+  await settle();
+  assert.equal(state.storage.useragent, "Final");
+  assert.equal(sentMessages.filter((m) => m.method === "useragent").length, 1);
 });

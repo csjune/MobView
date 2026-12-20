@@ -1,5 +1,11 @@
 /* registered only for the mobile view sites; hands the user-agent to page_context/inject.js */
+var __mobviewChannel;
+var __mobviewSeq;
 {
+  const runSeq = (__mobviewSeq = (__mobviewSeq || 0) + 1);
+  const isCurrentRun = function () {
+    return __mobviewSeq === runSeq;
+  };
   const normalizeHost = function (value) {
     if (typeof value !== "string") return "";
     const trimmed = value.trim().toLowerCase().replace(/\.+$/, "");
@@ -38,13 +44,23 @@
     try {
       const topHost = window.top.location && window.top.location.hostname;
       if (topHost) return {"kind": "host", "hostname": topHost};
+      const locOrigin = window.top.location && window.top.location.origin;
+      const topOrigin = locOrigin && locOrigin !== "null" ? locOrigin : window.top.origin;
+      if (topOrigin && topOrigin !== "null") {
+        const parsed = new URL(topOrigin);
+        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname) {
+          return {"kind": "host", "hostname": parsed.hostname};
+        }
+      }
     } catch (err) {}
     if (typeof location !== "undefined" && location.ancestorOrigins && location.ancestorOrigins.length) {
       const topOrigin = location.ancestorOrigins[location.ancestorOrigins.length - 1];
       if (!topOrigin || topOrigin === "null") return {"kind": "blocked"};
       try {
-        const parsedHost = new URL(topOrigin).hostname;
-        return parsedHost ? {"kind": "host", "hostname": parsedHost} : {"kind": "blocked"};
+        const parsed = new URL(topOrigin);
+        return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname
+          ? {"kind": "host", "hostname": parsed.hostname}
+          : {"kind": "blocked"};
       } catch (err) {
         return {"kind": "blocked"};
       }
@@ -67,8 +83,9 @@
     return Math.random().toString(36).slice(2) + Date.now().toString(36);
   };
   /*  */
-  const channel = "mobview-ua-" + randomToken();
-  let handshaked = false;
+  const existingChannel = typeof __mobviewChannel === "string" && __mobviewChannel ? __mobviewChannel : "";
+  const channel = existingChannel || ("mobview-ua-" + randomToken());
+  let handshaked = Boolean(existingChannel);
   let hasResolved = false;
   let resolvedUA = "";
   /*  */
@@ -83,36 +100,40 @@
   };
   /*  */
   const onReady = function (event) {
-    if (event && typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
     try {
       if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
         window.removeEventListener("mobview-ready", onReady, true);
       }
     } catch (err) {}
+    /* A superseded listener must not consume the current run's ready event. */
+    if (!isCurrentRun()) return;
+    if (event && typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
     handshaked = true;
+    __mobviewChannel = channel;
     dispatchChannelEvent("mobview-channel", channel, true);
-    if (hasResolved) dispatchChannelEvent(channel, resolvedUA, false);
+    if (hasResolved && isCurrentRun()) dispatchChannelEvent(channel, resolvedUA, false);
   };
   /*  */
-  try {
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      window.addEventListener("mobview-ready", onReady, true);
-    }
-    if (dispatchChannelEvent("mobview-channel", channel, true) === false) {
-      handshaked = true;
-      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
-        window.removeEventListener("mobview-ready", onReady, true);
+  if (!handshaked) {
+    try {
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("mobview-ready", onReady, true);
       }
-    }
-  } catch (err) {}
+      if (dispatchChannelEvent("mobview-channel", channel, true) === false) {
+        handshaked = true;
+        __mobviewChannel = channel;
+        if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+          window.removeEventListener("mobview-ready", onReady, true);
+        }
+      }
+    } catch (err) {}
+  }
   /*  */
   const deliverUA = function (ua) {
     hasResolved = true;
     resolvedUA = ua;
     if (handshaked) {
       dispatchChannelEvent(channel, ua, false);
-    } else {
-      dispatchChannelEvent("mobview-useragent", ua, false);
     }
   };
   /*  */
@@ -145,6 +166,7 @@
   };
   /*  */
   chrome.storage.local.get(["sites", "useragent"], function (e) {
+    if (!isCurrentRun()) return;
     if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.lastError) return;
     try {
       if (typeof localStorage !== "undefined" && localStorage) localStorage.removeItem("mobview-useragent");
@@ -167,6 +189,7 @@
     if (state.kind === "askBackground") {
       try {
         chrome.runtime.sendMessage({"path": "content-to-background", "method": "checkTopFrame"}, function (resp) {
+          if (!isCurrentRun()) return;
           if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.lastError) {
             blockFrame();
             return;

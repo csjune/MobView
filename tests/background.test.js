@@ -3,13 +3,23 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const {loadBackground, reloadBackground, fakeStorage, settle} = require("./harness");
+const {loadBackground, reloadBackground, fakeStorage, matchDnrRules, settle} = require("./harness");
 const {buildChrome, chromeDefaults} = require("../scripts/build-chrome");
 
 function buildChromeTemp(t) {
   const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "mobview-chrome-"));
   t.after(() => fs.rmSync(outputDir, {recursive: true, force: true}));
   return buildChrome({outputDir, artifactsDir: null});
+}
+
+function assertDomainRules(rules, headerCount) {
+  const headers = rules.filter((rule) => rule.action.type === "modifyHeaders");
+  const guards = rules.filter((rule) => rule.action.type === "allowAllRequests");
+  assert.equal(headers.length, headerCount);
+  assert.equal(guards.length, 1);
+  assert.equal(rules.length, headerCount + 1);
+  assert.deepEqual(rules.map((rule) => rule.id), Array.from({length: rules.length}, (_, i) => i + 1));
+  assert.deepEqual(guards[0].condition.resourceTypes, ["main_frame", "sub_frame"]);
 }
 
 function fromOptions(chrome, method, data) {
@@ -85,8 +95,7 @@ test("toolbar button toggles mobile view for the current site", async () => {
   chrome.action.onClicked.fire(state.tabs[0]);
   await settle();
   assert.deepEqual(state.storage.sites, ["naver.com"]);
-  assert.equal(state.rules.length, 3);
-  assert.deepEqual(state.rules.map((rule) => rule.id), [1, 2, 3]);
+  assertDomainRules(state.rules, 3);
   assert.deepEqual(state.rules[0].condition.requestDomains, ["naver.com"]);
   assert.deepEqual(state.rules[0].condition.resourceTypes, ["main_frame"]);
   assert.deepEqual(state.rules[1].condition.requestDomains, ["naver.com"]);
@@ -159,7 +168,7 @@ test("rapid clicks are processed in order", async () => {
   chrome.action.onClicked.fire(state.tabs[0]);
   await settle(50);
   assert.deepEqual(state.storage.sites, ["daum.net"]);
-  assert.equal(state.rules.length, 3);
+  assertDomainRules(state.rules, 3);
   assert.equal(state.reloads.length, 3);
 });
 
@@ -187,7 +196,7 @@ test("options: an empty user-agent falls back to the default", async () => {
   fromOptions(chrome, "useragent", {useragent: "   "});
   await settle();
   assert.equal("useragent" in state.storage, false);
-  assert.equal(state.rules.length, 3);
+  assertDomainRules(state.rules, 3);
   assert.equal(state.rules[0].action.requestHeaders[0].value, context.defaults.useragent);
   assert.equal(state.scripts.length, 2);
   /* the options page is told about the default so the text area shows it again */
@@ -230,7 +239,7 @@ test("firefox skips registration on bare wake-up and registers scripts, rules, a
 
   installed.chrome.runtime.onInstalled.fire({reason: "install"});
   await settle();
-  assert.equal(installed.state.rules.length, 3);
+  assertDomainRules(installed.state.rules, 3);
   assert.deepEqual(installed.state.scripts.map((script) => script.id), ["mobview-storage", "mobview-script"]);
   assert.deepEqual(installed.state.icons, {1: "ON", 2: "OFF"});
 
@@ -239,7 +248,7 @@ test("firefox skips registration on bare wake-up and registers scripts, rules, a
   assert.equal(startup.state.scriptingCalls.length, 0);
   startup.chrome.runtime.onStartup.fire();
   await settle();
-  assert.equal(startup.state.rules.length, 3);
+  assertDomainRules(startup.state.rules, 3);
   assert.deepEqual(startup.state.scripts.map((script) => script.id), ["mobview-storage", "mobview-script"]);
   assert.deepEqual(startup.state.icons, {1: "ON", 2: "OFF"});
 });
@@ -259,7 +268,7 @@ test("storage.local.get lastError preserves existing sites and recovers on the n
   chrome.action.onClicked.fire(state.tabs[0]);
   await settle();
   assert.deepEqual(state.storage.sites, ["naver.com", "daum.net"]);
-  assert.equal(state.rules.length, 3);
+  assertDomainRules(state.rules, 3);
   assert.equal(state.icons[1], "ON");
   assert.deepEqual(state.reloads.pop(), {tabId: 1, bypassCache: true});
 });
@@ -292,7 +301,7 @@ test("chrome service worker loads via importScripts and onInstalled registers sc
   await settle();
 
   assert.deepEqual(state.scripts.map((script) => script.id), ["mobview-storage", "mobview-script"]);
-  assert.equal(state.rules.length, 6);
+  assertDomainRules(state.rules, 7);
   assert.deepEqual(state.icons, {1: "ON", 2: "OFF"});
 });
 
@@ -319,42 +328,27 @@ test("chrome DNR rules set Chrome default user-agent with aligned Client Hints o
     ...allHints.map((header) => ({operation: "remove", header}))
   ];
 
-  assert.equal(state.rules.length, 6);
-  assert.deepEqual(state.rules.map((rule) => rule.id), [1, 2, 3, 4, 5, 6]);
-  for (const [index, urlFilter] of [
-    [0, "|https://"],
-    [1, "|https://"],
-    [2, "|https://"],
-    [3, "|http://"],
-    [4, "|http://"],
-    [5, "|http://"]
-  ]) {
-    const rule = state.rules[index];
-    assert.equal(rule.action.type, "modifyHeaders");
-    assert.equal(rule.condition.urlFilter, urlFilter);
-    assert.deepEqual(
-      rule.action.requestHeaders,
-      urlFilter === "|https://" ? expectedHttpsHeaders : expectedHttpHeaders
-    );
+  assertDomainRules(state.rules, 7);
+  for (const [scheme, expected] of [["https", expectedHttpsHeaders], ["http", expectedHttpHeaders]]) {
+    for (const resourceType of ["main_frame", "sub_frame", "script"]) {
+      const url = scheme + "://naver.com/";
+      const matched = matchDnrRules(state.rules, {url, initiatorUrl: url, resourceType});
+      assert.equal(matched.length, 1, `${url} ${resourceType}`);
+      assert.deepEqual(matched[0].action.requestHeaders, expected);
+    }
   }
-  assert.deepEqual(state.rules[0].condition.resourceTypes, ["main_frame"]);
-  assert.deepEqual(state.rules[1].condition.resourceTypes, ["sub_frame"]);
-  assert.deepEqual(state.rules[2].condition.excludedResourceTypes, ["main_frame", "sub_frame"]);
-  assert.deepEqual(state.rules[3].condition.resourceTypes, ["main_frame"]);
-  assert.deepEqual(state.rules[4].condition.resourceTypes, ["sub_frame"]);
-  assert.deepEqual(state.rules[5].condition.excludedResourceTypes, ["main_frame", "sub_frame"]);
 
   const iphoneUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1";
   fromOptions(chrome, "useragent", {useragent: iphoneUA});
   await settle();
 
-  assert.equal(state.rules.length, 3);
-  assert.deepEqual(state.rules.map((rule) => rule.id), [1, 2, 3]);
+  assertDomainRules(state.rules, 3);
   const expectedCustomHeaders = [
     {operation: "set", header: "user-agent", value: iphoneUA},
     ...allHints.map((header) => ({operation: "remove", header}))
   ];
   for (const rule of state.rules) {
+    if (rule.action.type === "allowAllRequests") continue;
     assert.equal(rule.action.type, "modifyHeaders");
     assert.equal("urlFilter" in rule.condition, false);
     assert.deepEqual(rule.action.requestHeaders, expectedCustomHeaders);
@@ -363,12 +357,12 @@ test("chrome DNR rules set Chrome default user-agent with aligned Client Hints o
 
 test("registerContentScripts and DNR handle IPv6, IPv4, and localhost without wildcard subdomain patterns", async () => {
   const cases = [
-    {url: "http://[::1]:8080/", site: "[::1]", matches: ["*://[::1]/*"]},
-    {url: "http://[2001:0DB8::1]/", site: "[2001:db8::1]", matches: ["*://[2001:db8::1]/*"]},
-    {url: "http://192.168.0.1/", site: "192.168.0.1", matches: ["*://192.168.0.1/*"]},
-    {url: "http://localhost:3000/", site: "localhost", matches: ["*://localhost/*"]}
+    {url: "http://[::1]:8080/", site: "[::1]", matches: ["*://[::1]/*"], singleLabel: false},
+    {url: "http://[2001:0DB8::1]/", site: "[2001:db8::1]", matches: ["*://[2001:db8::1]/*"], singleLabel: false},
+    {url: "http://192.168.0.1/", site: "192.168.0.1", matches: ["*://192.168.0.1/*"], singleLabel: false},
+    {url: "http://localhost:3000/", site: "localhost", matches: ["*://localhost/*"], singleLabel: true}
   ];
-  for (const {url, site, matches} of cases) {
+  for (const {url, site, matches, singleLabel} of cases) {
     const {chrome, state} = loadBackground({tabs: [{id: 1, url}]});
     await settle();
     chrome.action.onClicked.fire(state.tabs[0]);
@@ -376,8 +370,19 @@ test("registerContentScripts and DNR handle IPv6, IPv4, and localhost without wi
     assert.deepEqual(state.storage.sites, [site], url);
     assert.deepEqual(state.scripts[0].matches, matches, url);
     assert.deepEqual(state.scripts[1].matches, matches, url);
-    assert.deepEqual(state.rules[0].condition.requestDomains, [site], url);
-    assert.deepEqual(state.rules[1].condition.initiatorDomains, [site], url);
+    if (singleLabel) {
+      assert.equal(state.rules.some((r) => r.condition.requestDomains), false, url);
+      assert.deepEqual(
+        state.rules.filter((r) => r.action.type === "modifyHeaders" && r.condition.resourceTypes?.includes("main_frame")).map((r) => r.condition.urlFilter),
+        ["|https://" + site + "^", "|http://" + site + "^"],
+        url
+      );
+      assert.equal(matchDnrRules(state.rules, {url, resourceType: "main_frame"}).length, 1, url);
+      assert.equal(matchDnrRules(state.rules, {url: "http://app.localhost:3000/", resourceType: "main_frame"}).length, 0, url);
+    } else {
+      assert.deepEqual(state.rules[0].condition.requestDomains, [site], url);
+      assert.deepEqual(state.rules[1].condition.initiatorDomains, [site], url);
+    }
   }
 });
 
@@ -448,7 +453,7 @@ test("options: non-ASCII or control-char user-agent is rejected without breaking
   chrome.action.onClicked.fire(state.tabs[0]);
   await settle();
   assert.deepEqual(state.storage.sites, ["naver.com", "daum.net"]);
-  assert.equal(state.rules.length, 3);
+  assertDomainRules(state.rules, 3);
   assert.equal(state.rules[0].action.requestHeaders[0].value, "Valid-UA/1.0");
   assert.equal(state.icons[1], "ON");
   assert.deepEqual(state.reloads.pop(), {tabId: 1, bypassCache: true});
@@ -584,7 +589,7 @@ test("registerContentScripts or updateContentScripts failure rolls back toggle O
   toggle.chrome.action.onClicked.fire(toggle.state.tabs[0]);
   await settle();
   assert.deepEqual(toggle.state.storage.sites, ["naver.com"]);
-  assert.equal(toggle.state.rules.length, 3);
+  assertDomainRules(toggle.state.rules, 3);
   assert.equal(toggle.state.scripts.length, 2);
   assert.equal(toggle.state.icons[1], "ON");
   assert.deepEqual(toggle.state.reloads, [{tabId: 1, bypassCache: true}]);
@@ -658,7 +663,10 @@ test("legacy corrupted sites are sanitized on sync and config.sites handles non-
   await settle();
 
   assert.deepEqual(legacy.state.storage.sites, ["com", "ad.nl", "tistory.com"]);
-  assert.deepEqual(legacy.state.rules[0].condition.requestDomains, ["com", "ad.nl", "tistory.com"]);
+  assert.deepEqual(legacy.state.rules[0].condition.requestDomains, ["ad.nl", "tistory.com"]);
+  assert.equal(matchDnrRules(legacy.state.rules, {url: "https://google.com/", resourceType: "main_frame"}).length, 0);
+  assert.equal(matchDnrRules(legacy.state.rules, {url: "https://google.com/app.js", initiatorUrl: "https://google.com/", resourceType: "script"}).length, 0);
+  assert.equal(matchDnrRules(legacy.state.rules, {url: "http://com/", resourceType: "main_frame"}).length, 1);
   assert.deepEqual(legacy.state.scripts[0].matches, [
     "*://com/*",
     "*://ad.nl/*", "*://*.ad.nl/*",
@@ -820,7 +828,7 @@ test("bypassCache false reload, tabs.onUpdated URL icon transitions, removeSite 
   fromOptions(chrome, "removeSite", {site: "daum.net"});
   await settle();
   assert.deepEqual(state.storage.sites, ["naver.com"]);
-  assert.equal(state.rules.length, 3);
+  assertDomainRules(state.rules, 3);
   assert.equal(state.scripts.length, 2);
   assert.equal(state.executedScripts.length, 0);
 
@@ -867,7 +875,7 @@ test("ensureSynced self-heals failed onInstalled, preserves synced Chrome SW res
   healActivated.chrome.tabs.onActivated.fire({tabId: 1});
   await settle();
   assert.equal(healActivated.state.scripts.length, 2);
-  assert.equal(healActivated.state.rules.length, 3);
+  assertDomainRules(healActivated.state.rules, 3);
   assert.equal(healActivated.state.sessionStorage.mobviewSynced, true);
   assert.equal(healActivated.state.icons[1], "ON");
 
@@ -892,7 +900,7 @@ test("ensureSynced self-heals failed onInstalled, preserves synced Chrome SW res
   healUpdated.chrome.tabs.onUpdated.fire(1, {status: "loading"}, healUpdated.state.tabs[0]);
   await settle();
   assert.equal(healUpdated.state.scripts.length, 2);
-  assert.equal(healUpdated.state.rules.length, 3);
+  assertDomainRules(healUpdated.state.rules, 3);
   assert.equal(healUpdated.state.sessionStorage.mobviewSynced, true);
 
   // 3. Chrome reloadBackground preserves synced state without re-registering, and restores wiped scripts
@@ -905,7 +913,7 @@ test("ensureSynced self-heals failed onInstalled, preserves synced Chrome SW res
   initial.chrome.runtime.onInstalled.fire({reason: "install"});
   await settle();
   assert.equal(initial.state.sessionStorage.mobviewSynced, true);
-  assert.equal(initial.state.rules.length, 6);
+  assertDomainRules(initial.state.rules, 7);
 
   const warmRestart = reloadBackground(initial.state, {dir: outputDir});
   warmRestart.chrome.tabs.onActivated.fire({tabId: 1});
@@ -913,7 +921,7 @@ test("ensureSynced self-heals failed onInstalled, preserves synced Chrome SW res
   assert.deepEqual(warmRestart.state.scriptingCalls, ["get"]);
   assert.equal(warmRestart.context.core.synced, true);
   assert.equal(warmRestart.state.scripts.length, 2);
-  assert.equal(warmRestart.state.rules.length, 6);
+  assertDomainRules(warmRestart.state.rules, 7);
 
   const wipedRestart = reloadBackground(warmRestart.state, {dir: outputDir});
   wipedRestart.state.scripts = [];
@@ -921,7 +929,7 @@ test("ensureSynced self-heals failed onInstalled, preserves synced Chrome SW res
   await settle();
   assert.ok(wipedRestart.state.scriptingCalls.includes("register"));
   assert.equal(wipedRestart.state.scripts.length, 2);
-  assert.equal(wipedRestart.state.rules.length, 6);
+  assertDomainRules(wipedRestart.state.rules, 7);
 
   // 4. tabs.onReplaced updates icon for the replacement tab
   const replacedRestart = reloadBackground(wipedRestart.state, {dir: outputDir});
@@ -965,6 +973,10 @@ test("parseSiteInput normalizes entered hosts and http(s) URLs while preserving 
     "https://news.naver.com/a?b=1": "news.naver.com",
     "//m.example.com/x": "m.example.com",
     "localhost:3000": "localhost",
+    "http://3dev:8080/": "3dev",
+    "http://dev_api:9000/": "dev_api",
+    "한글.kr:8080/api": "xn--bj0bj06e.kr",
+    "example.com/path:1234": "example.com",
     "192.168.0.1:8080/a": "192.168.0.1",
     "[::1]:8080": "[::1]",
     "2001:0DB8::1": "[2001:db8::1]",
@@ -987,6 +999,14 @@ test("parseSiteInput normalizes entered hosts and http(s) URLs while preserving 
     "*.example.com",
     "http://*/",
     "12345",
+    "3dev:8080",
+    "dev_api:8080",
+    "내부:80",
+    "dev:3000/path",
+    "3dev:8080?foo=example.com",
+    "//tel:12345",
+    "//dev_api:8080",
+    "dev..:8080",
     null
   ];
   for (const input of rejected) {
@@ -1107,4 +1127,407 @@ test("options.addSite validates, deduplicates, subsumes covered sites, syncs mat
   assert.deepEqual(rollbackExisting.state.storage.sites, ["daum.net", "naver.com"]);
   assert.equal(rollbackExisting.state.icons[1], "ON");
   assert.equal(rollbackExisting.state.tabs[0].sessionStorage.items["mobview-useragent"], rollbackExisting.context.defaults.useragent);
+});
+
+test("single-label hosts use exact urlFilter, Chrome aligns loopback HTTP Client Hints, and checkTopFrame/bypassCache edge cases work", async (t) => {
+  const fx = loadBackground({storage: {sites: ["dev", "localhost", "naver.com"]}});
+  fx.chrome.runtime.onInstalled.fire({reason: "install"});
+  await settle();
+
+  /* parseSiteInput rejects schemeless non-HTTP URIs while keeping localhost:port and domain:port */
+  assert.equal(fx.context.core.parseSiteInput("tel:12345"), "");
+  assert.equal(fx.context.core.parseSiteInput("sms:55512"), "");
+  assert.equal(fx.context.core.parseSiteInput("localhost:3000"), "localhost");
+  assert.equal(fx.context.core.parseSiteInput("example.com:8080/a"), "example.com");
+  assert.equal(fx.context.core.parseSiteInput("http://dev:8080/app"), "dev");
+
+  /* Firefox: exact single-label matching does not bleed into *.dev or *.localhost */
+  assert.equal(matchDnrRules(fx.state.rules, {url: "http://dev/", resourceType: "main_frame"}).length, 1);
+  assert.equal(matchDnrRules(fx.state.rules, {url: "http://dev/api", initiatorUrl: "http://dev/", resourceType: "xmlhttprequest"}).length, 1);
+  assert.equal(matchDnrRules(fx.state.rules, {url: "http://dev/frame", initiatorUrl: "https://desktop.com/", resourceType: "sub_frame"}).length, 0);
+  assert.equal(matchDnrRules(fx.state.rules, {url: "https://web.dev/", resourceType: "main_frame"}).length, 0);
+  assert.equal(matchDnrRules(fx.state.rules, {url: "https://web.dev/app.js", initiatorUrl: "https://web.dev/", resourceType: "script"}).length, 0);
+  assert.equal(matchDnrRules(fx.state.rules, {url: "https://cdn.example.com/a.js", initiatorUrl: "https://web.dev/", resourceType: "script"}).length, 0);
+  assert.equal(matchDnrRules(fx.state.rules, {url: "http://localhost:3000/", resourceType: "main_frame"}).length, 1);
+  assert.equal(matchDnrRules(fx.state.rules, {url: "http://localhost:3000/api", initiatorUrl: "http://localhost:3000/", resourceType: "xmlhttprequest"}).length, 1);
+  assert.equal(matchDnrRules(fx.state.rules, {url: "http://app.localhost:3000/", resourceType: "main_frame"}).length, 0);
+  assert.equal(matchDnrRules(fx.state.rules, {url: "http://app.localhost:3000/api", initiatorUrl: "http://app.localhost:3000/", resourceType: "xmlhttprequest"}).length, 0);
+
+  /* Chrome: loopback HTTP gets aligned Client Hints, non-loopback HTTP strips them, and no duplicate rule conflicts */
+  const {outputDir} = buildChromeTemp(t);
+  const cr = loadBackground({dir: outputDir, storage: {sites: ["dev", "localhost", "127.0.0.1", "[::1]", "naver.com"]}});
+  cr.chrome.runtime.onInstalled.fire({reason: "install"});
+  await settle();
+
+  const headerOp = (rules, req, header) => {
+    const matched = matchDnrRules(rules, req);
+    assert.equal(matched.length, 1, `expected exactly 1 rule for ${req.url} (${req.resourceType})`);
+    const h = matched[0].action.requestHeaders.find((item) => item.header === header);
+    return h ? h.operation : null;
+  };
+
+  assert.equal(headerOp(cr.state.rules, {url: "http://localhost:3000/", resourceType: "main_frame"}, "sec-ch-ua"), "set");
+  assert.equal(headerOp(cr.state.rules, {url: "http://localhost:3000/api", initiatorUrl: "http://localhost:3000/", resourceType: "xmlhttprequest"}, "sec-ch-ua"), "set");
+  assert.equal(headerOp(cr.state.rules, {url: "http://127.0.0.1:8080/", resourceType: "main_frame"}, "sec-ch-ua"), "set");
+  assert.equal(headerOp(cr.state.rules, {url: "http://127.0.0.1:8080/api", initiatorUrl: "http://127.0.0.1:8080/", resourceType: "xmlhttprequest"}, "sec-ch-ua"), "set");
+  assert.equal(headerOp(cr.state.rules, {url: "http://[::1]:8080/", resourceType: "main_frame"}, "sec-ch-ua"), "set");
+  assert.equal(headerOp(cr.state.rules, {url: "http://cdn.other.com/x.js", initiatorUrl: "http://127.0.0.1:8080/", resourceType: "script"}, "sec-ch-ua"), "remove");
+  assert.equal(headerOp(cr.state.rules, {url: "http://dev/", resourceType: "main_frame"}, "sec-ch-ua"), "remove");
+  assert.equal(headerOp(cr.state.rules, {url: "https://dev/", resourceType: "main_frame"}, "sec-ch-ua"), "set");
+  assert.equal(headerOp(cr.state.rules, {url: "https://naver.com/", resourceType: "main_frame"}, "sec-ch-ua"), "set");
+  assert.equal(headerOp(cr.state.rules, {url: "http://naver.com/", resourceType: "main_frame"}, "sec-ch-ua"), "remove");
+  assert.equal(matchDnrRules(cr.state.rules, {url: "https://web.dev/", resourceType: "main_frame"}).length, 0);
+  assert.equal(matchDnrRules(cr.state.rules, {url: "http://app.localhost:3000/", resourceType: "main_frame"}).length, 0);
+
+  /* checkTopFrame resolves blob:https://... tab URLs without enabling opaque blob:null */
+  const blobEnabled = await fx.chrome.runtime.sendMessage(
+    {path: "content-to-background", method: "checkTopFrame"},
+    undefined,
+    undefined,
+    {tab: {id: 10, url: "blob:https://m.naver.com/550e8400-e29b-41d4-a716-446655440000"}}
+  );
+  assert.deepEqual(blobEnabled, {enabled: true, useragent: fx.context.defaults.useragent});
+  const blobOther = await fx.chrome.runtime.sendMessage(
+    {path: "content-to-background", method: "checkTopFrame"},
+    undefined,
+    undefined,
+    {tab: {id: 11, url: "blob:https://daum.net/550e8400-e29b-41d4-a716-446655440000"}}
+  );
+  assert.deepEqual(blobOther, {enabled: false, useragent: ""});
+  const blobOpaque = await fx.chrome.runtime.sendMessage(
+    {path: "content-to-background", method: "checkTopFrame"},
+    undefined,
+    undefined,
+    {tab: {id: 12, url: "blob:null/550e8400-e29b-41d4-a716-446655440000"}}
+  );
+  assert.deepEqual(blobOpaque, {enabled: false, useragent: ""});
+
+  /* bypassCache broadcasts updated settings and returns {ok: false} on storage write failure */
+  fx.state.toOptions.length = 0;
+  const bypassOk = await fx.chrome.runtime.sendMessage({
+    path: "options-to-background",
+    method: "bypassCache",
+    data: {bypassCache: false}
+  });
+  await settle();
+  assert.deepEqual(bypassOk, {ok: true, bypassCache: false});
+  assert.equal(fx.state.storage.bypassCache, false);
+  assert.equal(lastToOptions(fx.state, "settings").data.bypassCache, false);
+
+  fx.state.storageWriteError = {message: "disk full"};
+  const bypassFail = await fx.chrome.runtime.sendMessage({
+    path: "options-to-background",
+    method: "bypassCache",
+    data: {bypassCache: true}
+  });
+  await settle();
+  fx.state.storageWriteError = null;
+  assert.deepEqual(bypassFail, {ok: false, bypassCache: false});
+  assert.equal(fx.state.storage.bypassCache, false);
+});
+
+test("single-label cross-site rules cover the first request but exclude desktop frames and tabless requests", async (t) => {
+  const {outputDir} = buildChromeTemp(t);
+  for (const dir of [undefined, outputDir]) {
+    const tabs = [
+      {id: 1, url: "http://localhost:3000/"}, {id: 2, url: "http://app.localhost/"},
+      {id: 3, url: "https://web.dev/"}, {id: 4, url: "https://dev/"},
+      {id: 5, url: "http://127.0.0.1/"}, {id: 6, url: "https://shop.dev/"}
+    ];
+    const sites = ["localhost", "dev", "com", "shop.dev", "example.com", "127.0.0.1"];
+    const {chrome, state, context} = loadBackground({dir, tabs, storage: {sites}});
+    await Promise.all(chrome.runtime.onInstalled.fire({reason: "install"}));
+    assert.ok(state.sessionRules.length);
+    for (const {condition} of state.rules) {
+      assert.equal(condition.excludedTabIds, undefined);
+      for (const field of ["initiatorDomains", "requestDomains"]) {
+        assert.ok(!(condition[field] || []).some(context.core.isSingleLabelHost));
+      }
+    }
+    for (const {condition, action} of state.sessionRules) {
+      if (action.type === "allow") {
+        assert.deepEqual(condition.tabIds, [2, 3]);
+        continue;
+      }
+      assert.deepEqual(condition.excludedTabIds, [-1]);
+      assert.equal(condition.domainType, "thirdParty");
+    }
+    const hits = (tabId, initiatorUrl, url, resourceType = "script") => matchDnrRules(
+      [...state.rules, ...state.sessionRules], {tabId, initiatorUrl, url, resourceType}
+    );
+    for (const [id, origin, target, type] of [
+      [2, tabs[1].url, "http://localhost/", "main_frame"],
+      [3, tabs[2].url, "https://example.com/", "main_frame"],
+      [100, tabs[0].url, "https://cdn.example.net/first.js"],
+      [1, tabs[0].url, "https://cdn.example.net/app.js"],
+      [1, tabs[0].url, "http://cdn.example.net/api", "xmlhttprequest"],
+      [1, tabs[0].url, "http://127.0.0.1/api"],
+      [1, tabs[0].url, "https://example.com/", "sub_frame"],
+      [1, tabs[0].url, "https://dev/", "sub_frame"],
+      [1, tabs[0].url, "http://localhost:8000/self", "sub_frame"],
+      [4, tabs[3].url, "https://cdn.example.net/app.js"],
+      [5, tabs[4].url, "http://localhost:3000/", "sub_frame"],
+      [5, tabs[4].url, "http://localhost:3000/api"],
+      [6, tabs[5].url, "https://cdn.example.net/app.js"],
+      [6, tabs[5].url, "https://dev/", "sub_frame"],
+      [6, "https://example.com/", "https://cdn.example.net/app.js"]
+    ]) {
+      const matched = hits(id, origin, target, type);
+      assert.equal(matched.length, 1, `expected 1 rule: ${origin} -> ${target} (${type})`);
+      assert.equal(matched[0].action.requestHeaders[0].value, context.config.useragent);
+    }
+    for (const [id, origin, target, type] of [
+      [100, tabs[1].url, "http://localhost:3000/", "sub_frame"],
+      [100, tabs[2].url, "https://dev/", "sub_frame"],
+      [2, tabs[1].url, "http://localhost:3000/", "sub_frame"],
+      [3, tabs[2].url, "https://dev/", "sub_frame"],
+      [3, tabs[2].url, "https://cdn.example.net/x.js"],
+      [1, tabs[1].url, "http://localhost:3000/", "sub_frame"],
+      [1, tabs[1].url, "https://cdn.example.net/x.js"],
+      [1, "https://desktop.com/", "https://cdn.example.net/x.js"],
+      [1, tabs[0].url, "https://cdn.example.net/", "sub_frame"],
+      [1, "https://third.party/", "http://localhost/api"],
+      [undefined, tabs[0].url, "https://cdn.example.net/app.js"]
+    ]) assert.equal(hits(id, origin, target, type).length, 0, `${origin} -> ${target} (${type})`);
+  }
+});
+
+test("Chrome subresource hints depend only on the destination with no overlapping header rules", async (t) => {
+  const {outputDir} = buildChromeTemp(t);
+  const tabs = [{id: 1, url: "http://localhost/"}, {id: 2, url: "http://127.0.0.1/"}, {id: 3, url: "http://example.com/"}];
+  const {chrome, state} = loadBackground({dir: outputDir, tabs, storage: {sites: ["localhost", "127.0.0.1", "example.com"]}});
+  await Promise.all(chrome.runtime.onInstalled.fire({reason: "install"}));
+  const check = (chromium) => {
+    for (const tab of tabs) {
+      for (const [url, secure] of [
+        ["http://localhost:3000/", true], ["http://a.b.localhost/", true], ["http://127.0.0.1/", true],
+        ["http://127.2.3.4:9000/", true], ["http://[::1]:5000/", true], ["https://cdn.example.org/", true],
+        ["http://127.example.com/", false], ["http://localhost.example.com/", false], ["http://cdn.example.org/", false],
+        ["http://[2001:db8::1]/", false], ["http://192.168.0.1/", false], ["http://1270.example.org/", false]
+      ]) {
+        const req = {url, initiatorUrl: tab.url, tabId: tab.id, resourceType: "xmlhttprequest"};
+        const matched = matchDnrRules([...state.rules, ...state.sessionRules], req);
+        assert.equal(matched.length, 1, `${tab.url} -> ${url}`);
+        const headers = matched[0].action.requestHeaders;
+        for (const name of ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"]) {
+          assert.equal(headers.find((h) => h.header === name).operation, chromium && secure ? "set" : "remove", url);
+        }
+        assert.equal(headers.find((h) => h.header === "sec-ch-ua-model").operation, "remove");
+      }
+    }
+  };
+  check(true);
+  await chrome.runtime.sendMessage({path: "options-to-background", method: "useragent", data: {useragent: "Mobile Firefox/158"}});
+  check(false);
+});
+
+test("desktop ancestors suppress both self and external requests from embedded enabled frames", async () => {
+  const {chrome, state} = loadBackground({storage: {sites: ["localhost"]}});
+  await Promise.all(chrome.runtime.onInstalled.fire({reason: "install"}));
+  const rules = [...state.rules, ...state.sessionRules];
+  for (const url of ["http://localhost/app.js", "https://cdn.example.net/app.js"]) {
+    const req = {url, initiatorUrl: "http://localhost/", resourceType: "script", tabId: 99};
+    assert.equal(matchDnrRules(rules, req).length, 1);
+    for (const ancestors of [["https://desktop.org/"], ["http://localhost/", "http://app.localhost/"]]) {
+      assert.equal(matchDnrRules(rules, {...req, ancestors}).length, 0);
+    }
+  }
+});
+
+test("Chrome protects already open desktop tabs until enabled navigation, including across worker restarts", async (t) => {
+  const {outputDir} = buildChromeTemp(t);
+  const tabs = [{id: 1, url: "http://app.localhost/"}, {id: 2, url: "https://desktop.com/"}];
+  const {chrome, state} = loadBackground({dir: outputDir, tabs, storage: {sites: ["localhost"]}});
+  const excluded = () => state.sessionRules.find((r) => r.condition.tabIds)?.condition.tabIds || [];
+  await Promise.all(chrome.runtime.onStartup.fire());
+  assert.deepEqual(excluded(), [1, 2]);
+  const before = structuredClone(state.rules);
+  await Promise.all(chrome.tabs.onUpdated.fire(1, {url: tabs[0].url}, tabs[0]));
+  assert.deepEqual(excluded(), [1, 2]);
+  tabs[0].url = "http://localhost/";
+  await Promise.all(chrome.tabs.onUpdated.fire(1, {url: tabs[0].url}, tabs[0]));
+  assert.deepEqual(excluded(), [2]);
+  const restarted = reloadBackground(state, {dir: outputDir});
+  tabs[1].url = "http://localhost/";
+  await Promise.all(restarted.chrome.tabs.onUpdated.fire(2, {url: tabs[1].url}, tabs[1]));
+  assert.deepEqual(excluded(), []);
+  assert.deepEqual(state.rules, before);
+  await restarted.chrome.runtime.sendMessage({path: "options-to-background", method: "removeSite", data: {site: "localhost"}});
+  assert.deepEqual(state.sessionRules, []);
+  assert.deepEqual(state.rules, []);
+});
+
+test("session rule update failures roll back site and UA changes across both rulesets", async () => {
+  const tabs = [{id: 1, url: "http://localhost/"}];
+  const {chrome, state, context} = loadBackground({tabs, storage: {sites: ["localhost"], useragent: "Previous"}});
+  await Promise.all(chrome.runtime.onStartup.fire());
+  const snapshot = () => structuredClone([state.rules, state.sessionRules, state.scripts, state.storage]);
+  const before = snapshot();
+  const dnr = chrome.declarativeNetRequest;
+  const update = dnr.updateSessionRules;
+  for (const [method, data] of [["addSite", {site: "example.org"}], ["useragent", {useragent: "New"}]]) {
+    dnr.updateSessionRules = async () => {
+      dnr.updateSessionRules = update;
+      throw new Error("session update rejected");
+    };
+    const result = await chrome.runtime.sendMessage({path: "options-to-background", method, data});
+    if (method === "addSite") assert.equal(result.ok, false);
+    else assert.equal(lastToOptions(state, "useragentInvalid").data.reason, "apply");
+    assert.deepEqual(snapshot(), before);
+    assert.deepEqual([...context.config.sites], ["localhost"]);
+    assert.equal(context.config.useragent, "Previous");
+  }
+});
+
+test("Chrome ruleset replacement protects already loaded suffix-sharing frames without blocking their parent", async (t) => {
+  const {outputDir} = buildChromeTemp(t);
+  const tabs = [
+    {id: 1, url: "http://localhost/", frames: [
+      {hostname: "localhost"}, {hostname: "app.localhost"}, {hostname: "app.localhost"},
+      {hostname: "other.example.org"}, {hostname: "open.localhost"}
+    ]},
+    {id: 2, url: "https://desktop.org/"},
+    {id: 3, url: "http://localhost/", hangExecute: true},
+    {id: 4, url: "http://localhost/", discarded: true}
+  ];
+  const {chrome, state, context} = loadBackground({dir: outputDir, tabs, storage: {sites: ["localhost", "open.localhost"]}});
+  context.core.storageSyncTimeout = 40;
+  await Promise.all(chrome.runtime.onStartup.fire());
+  assert.deepEqual(state.executedScripts.map((item) => item.target.tabId), [1, 3]);
+  const check = (ids) => {
+    assert.ok(state.sessionRules.length);
+    assert.deepEqual(state.sessionRules.find((r) => r.condition.tabIds).condition.tabIds, ids);
+    for (const {condition, action} of state.sessionRules) {
+      if (action.type === "allow") continue;
+      assert.deepEqual(condition.excludedTabIds, [-1]);
+      assert.deepEqual(condition.excludedInitiatorDomains, ["open.localhost", "app.localhost"]);
+    }
+    const req = {tabId: 1, resourceType: "script", url: "https://cdn.example.org/a.js"};
+    assert.equal(matchDnrRules(state.sessionRules, {...req, initiatorUrl: "http://app.localhost/"}).length, 0);
+    assert.equal(matchDnrRules(state.sessionRules, {...req, initiatorUrl: "http://localhost/"}).length, 1);
+  };
+  check([2, 3]);
+  tabs[1].url = "http://localhost/";
+  await Promise.all(chrome.tabs.onUpdated.fire(2, {url: tabs[1].url}, tabs[1]));
+  check([3]);
+  /* Complete and same-document updates must keep a timed-out tab's session guard. */
+  tabs[2].status = "complete";
+  await Promise.all(chrome.tabs.onUpdated.fire(3, {status: "complete"}, {id: 3, url: tabs[2].url, status: "complete"}));
+  check([3]);
+  await Promise.all(chrome.tabs.onUpdated.fire(3, {url: "http://localhost/#section"}, {id: 3, url: "http://localhost/#section", status: "complete"}));
+  check([3]);
+  /* Reloading the tab is a document navigation and lifts its guard. */
+  await Promise.all(chrome.tabs.onUpdated.fire(3, {status: "loading"}, {id: 3, url: tabs[2].url, status: "loading"}));
+  assert.equal(state.sessionRules.find((r) => r.condition.tabIds), undefined);
+  assert.deepEqual([...context.core.excludedTabs], []);
+});
+
+test("Chrome includeTab does not wait on ensureSynced or skip navigations during ruleset rebuild", async (t) => {
+  const {outputDir} = buildChromeTemp(t);
+  const tabs = [{id: 1, url: "http://localhost/"}];
+  const {chrome, state, context} = loadBackground({dir: outputDir, tabs, storage: {sites: ["localhost"]}});
+  const excluded = () => state.sessionRules.find((r) => r.condition.tabIds)?.condition.tabIds || [];
+  await Promise.all(chrome.runtime.onStartup.fire());
+  assert.deepEqual([...context.core.excludedTabs], []);
+  assert.deepEqual(excluded(), []);
+
+  /* 1. Navigation during an in-flight rebuild still clears the newly added guard for that tab. */
+  state.tabs.push({id: 2, url: "https://desktop.org/"});
+  const dnr = chrome.declarativeNetRequest;
+  const origUpdateSession = dnr.updateSessionRules.bind(dnr);
+  let releaseRebuild;
+  let signalRebuildHeld;
+  const rebuildHeld = new Promise((resolve) => {signalRebuildHeld = resolve;});
+  dnr.updateSessionRules = (opts) => {
+    dnr.updateSessionRules = origUpdateSession;
+    signalRebuildHeld();
+    return new Promise((resolve) => {
+      releaseRebuild = () => resolve(origUpdateSession(opts));
+    });
+  };
+  const uaPromise = chrome.runtime.sendMessage({
+    path: "options-to-background",
+    method: "useragent",
+    data: {useragent: "Rebuild-UA"}
+  });
+  await rebuildHeld;
+  assert.equal(context.core.excludedTabs, null);
+  const navTab = {id: 2, url: "http://localhost/", status: "loading"};
+  const navPromises = chrome.tabs.onUpdated.fire(2, {status: "loading", url: navTab.url}, navTab);
+  releaseRebuild();
+  await Promise.all([uaPromise, ...navPromises]);
+  assert.deepEqual(excluded(), []);
+  assert.deepEqual([...context.core.excludedTabs], []);
+
+  /* 2. After a worker restart, includeTab runs even while ensureSynced's session.get is pending. */
+  state.sessionRules = [{
+    id: 1,
+    priority: 2,
+    action: {type: "allow"},
+    condition: {tabIds: [2], excludedResourceTypes: ["main_frame"]}
+  }];
+  const restarted = reloadBackground(state, {dir: outputDir});
+  let sessionUpdates = 0;
+  const origRestartUpdate = restarted.chrome.declarativeNetRequest.updateSessionRules.bind(restarted.chrome.declarativeNetRequest);
+  restarted.chrome.declarativeNetRequest.updateSessionRules = (opts) => {
+    sessionUpdates += 1;
+    return origRestartUpdate(opts);
+  };
+  let releaseSessionGet;
+  const origSessionGet = restarted.chrome.storage.session.get.bind(restarted.chrome.storage.session);
+  restarted.chrome.storage.session.get = (keys, cb) => new Promise((resolve) => {
+    releaseSessionGet = () => origSessionGet(keys, cb).then(resolve);
+  });
+  const restartPromises = restarted.chrome.tabs.onUpdated.fire(2, {status: "loading", url: navTab.url}, navTab);
+  await settle();
+  assert.equal(sessionUpdates, 1);
+  assert.deepEqual(excluded(), []);
+  releaseSessionGet();
+  await Promise.all(restartPromises);
+  assert.deepEqual(excluded(), []);
+});
+
+test("Chrome top-domain guards apply immediately after rule replacement, including before tabs.onUpdated", async (t) => {
+  const {outputDir} = buildChromeTemp(t);
+  const tabs = [{id: 1, url: "http://app.localhost/"}, {id: 2, url: "https://desktop.org/"}];
+  const {chrome, state} = loadBackground({dir: outputDir, tabs, topDomains: true, storage: {sites: ["localhost"]}});
+  await Promise.all(chrome.runtime.onStartup.fire());
+  assert.ok(state.sessionRules.some((r) => r.condition.topDomains?.includes("app.localhost")));
+  assert.ok(state.sessionRules.some((r) => r.condition.excludedTopDomains?.includes("localhost")));
+  assert.ok(state.sessionRules.every((r) => !r.condition.tabIds));
+  /* No inherited frame guard: these frames were open before the current ruleset. */
+  const rules = [...state.rules, ...state.sessionRules].filter((r) => r.action.type !== "allowAllRequests");
+  for (const tab of tabs) {
+    for (const url of ["http://localhost/self.js", "https://other.org/external.js"]) {
+      const req = {tabId: tab.id, resourceType: "script", url, initiatorUrl: "http://localhost/"};
+      assert.equal(matchDnrRules(rules, {...req, ancestors: [tab.url]}).length, 0);
+      assert.equal(matchDnrRules(rules, req).length, 1);
+    }
+  }
+});
+
+test("ordinary domains and IPs keep embedded requests desktop without requiring a single-label site", async (t) => {
+  const {outputDir} = buildChromeTemp(t);
+  for (const mode of [{}, {dir: outputDir}, {dir: outputDir, topDomains: true}]) {
+    const desktop = "https://desktop.example.net/";
+    const tabs = [{id: 1, url: desktop}, {id: 2, url: "https://shop.example.org/"}];
+    const {chrome, state} = loadBackground({...mode, tabs, storage: {sites: ["example.org", "127.0.0.1"]}});
+    await Promise.all(chrome.runtime.onStartup.fire());
+    assert.equal(state.executedScripts.length, 0);
+    const rules = [...state.rules, ...state.sessionRules];
+    const beforeRegistration = rules.filter((r) => r.action.type !== "allowAllRequests");
+    for (const initiatorUrl of ["https://shop.example.org/", "http://127.0.0.1/"]) {
+      for (const url of [initiatorUrl + "api", "https://cdn.example.net/app.js"]) {
+        const req = {url, initiatorUrl, resourceType: "xmlhttprequest"};
+        assert.equal(matchDnrRules(rules, {...req, tabId: 2}).length, 1);
+        const embedded = {...req, ancestors: [desktop]};
+        assert.equal(matchDnrRules(rules, {...embedded, tabId: 99}).length, 0);
+        if (mode.dir) assert.equal(matchDnrRules(beforeRegistration, {...embedded, tabId: 1}).length, 0);
+      }
+    }
+    tabs[0].url = "http://127.0.0.1/";
+    await Promise.all(chrome.tabs.onUpdated.fire(1, {url: tabs[0].url}, tabs[0]));
+    const moved = {url: "https://cdn.example.net/app.js", initiatorUrl: tabs[0].url, resourceType: "script", tabId: 1};
+    assert.equal(matchDnrRules([...state.rules, ...state.sessionRules], moved).length, 1);
+  }
 });

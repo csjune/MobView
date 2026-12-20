@@ -1,4 +1,4 @@
-{
+(function () {
   const fallback = "Mozilla/5.0 (Android 15; Mobile; rv:158.0) Gecko/158.0 Firefox/158.0";
   const TypeErrorCtor = TypeError;
   const ErrorCtor = Error;
@@ -88,6 +88,15 @@
     }
     return event.detail;
   };
+  /*  */
+  const PING_EVENT = "mobview-ping";
+  if (dispatchWinEvent && CustomEventCtor) {
+    try {
+      if (dispatchWinEvent(window, new CustomEventCtor(PING_EVENT, {"cancelable": true})) === false) {
+        return;
+      }
+    } catch (e) {}
+  }
   /*  */
   const defineName = function (fn, name) {
     defineProperty(fn, "name", {"value": name, "configurable": true});
@@ -840,6 +849,13 @@
   /*  */
   applyUA(canUseFallbackImmediately ? (readSession() || fallback) : null);
   /*  */
+  if (addWinListener) {
+    addWinListener(window, PING_EVENT, function (event) {
+      stopEvent(event);
+      preventEvent(event);
+    }, true);
+  }
+  /*  */
   if (addWinListener && dispatchWinEvent && CustomEventCtor) {
     const onChannel = function (event) {
       const ch = getEventDetail(event);
@@ -849,7 +865,6 @@
       removeWinListener(window, "mobview-channel", onChannel, true);
       const onUA = function (uaEvent) {
         stopEvent(uaEvent);
-        removeWinListener(window, ch, onUA, true);
         const detail = getEventDetail(uaEvent);
         if (typeof detail === "string") applyUA(sanitizePrintableAscii(detail));
       };
@@ -860,4 +875,4 @@
       dispatchWinEvent(window, new CustomEventCtor("mobview-ready"));
     } catch (e) {}
   }
-}
+})();

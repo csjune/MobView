@@ -80,29 +80,51 @@ function navigatorValues(navigator) {
   return values;
 }
 
-test("storage script writes the default user-agent to sessionStorage, purges localStorage, and emits CustomEvent", async () => {
+function attachHandshakeListener(window) {
+  const events = [];
+  const leakedPublic = [];
+  window.addEventListener("mobview-useragent", (event) => leakedPublic.push(event.detail), true);
+  window.addEventListener("mobview-channel", (event) => {
+    const ch = event.detail;
+    if (typeof ch !== "string" || !ch) return;
+    event.preventDefault();
+    window.addEventListener(ch, (uaEvent) => events.push(uaEvent.detail), true);
+  }, true);
+  return {events, leakedPublic};
+}
+
+test("storage script writes the default user-agent to sessionStorage, purges localStorage, and uses private channel only", async () => {
   const {chrome, context, storageScript} = await registeredScripts({});
   const sessionStorage = fakeStorage();
   const localStorage = fakeStorage({"mobview-useragent": "Stale-UA"});
   const window = createWindow();
-  const events = [];
-  window.addEventListener("mobview-useragent", (event) => events.push(event.detail), true);
+  const leakedPublic = [];
+  window.addEventListener("mobview-useragent", (event) => leakedPublic.push(event.detail), true);
 
   runContentScript(storageScript, {chrome, sessionStorage, localStorage, window});
   await settle();
 
   assert.equal(sessionStorage.items["mobview-useragent"], context.defaults.useragent);
   assert.equal("mobview-useragent" in localStorage.items, false);
+  assert.deepEqual(leakedPublic, []);
+
+  const events = [];
+  window.addEventListener("mobview-channel", (event) => {
+    event.preventDefault();
+    window.addEventListener(event.detail, (uaEvent) => events.push(uaEvent.detail), true);
+  }, true);
+  window.dispatchEvent(new window.CustomEvent("mobview-ready"));
+
   assert.deepEqual(events, [context.defaults.useragent]);
+  assert.deepEqual(leakedPublic, []);
 });
 
-test("storage script writes a custom user-agent to sessionStorage, purges localStorage, and emits CustomEvent", async () => {
+test("storage script writes a custom user-agent to sessionStorage, purges localStorage, and delivers via handshake channel", async () => {
   const {chrome, storageScript} = await registeredScripts({useragent: "UA2"});
   const sessionStorage = fakeStorage();
   const localStorage = fakeStorage({"mobview-useragent": "Stale-UA"});
   const window = createWindow();
-  const events = [];
-  window.addEventListener("mobview-useragent", (event) => events.push(event.detail), true);
+  const {events, leakedPublic} = attachHandshakeListener(window);
 
   runContentScript(storageScript, {chrome, sessionStorage, localStorage, window});
   await settle();
@@ -110,6 +132,7 @@ test("storage script writes a custom user-agent to sessionStorage, purges localS
   assert.equal(sessionStorage.items["mobview-useragent"], "UA2");
   assert.equal("mobview-useragent" in localStorage.items, false);
   assert.deepEqual(events, ["UA2"]);
+  assert.deepEqual(leakedPublic, []);
 });
 
 test("storage script sanitizes non-ASCII, control-char, and multiline UA in chrome.storage.local", async () => {
@@ -118,22 +141,21 @@ test("storage script sanitizes non-ASCII, control-char, and multiline UA in chro
     const sessionStorage = fakeStorage();
     const localStorage = fakeStorage();
     const window = createWindow();
-    const events = [];
-    window.addEventListener("mobview-useragent", (event) => events.push(event.detail), true);
+    const {events, leakedPublic} = attachHandshakeListener(window);
 
     runContentScript(storageScript, {chrome, sessionStorage, localStorage, window});
     await settle();
 
     assert.equal(sessionStorage.items["mobview-useragent"], context.defaults.useragent);
     assert.deepEqual(events, [context.defaults.useragent]);
+    assert.deepEqual(leakedPublic, []);
   }
 
   const {chrome, storageScript} = await registeredScripts({useragent: "Mozilla/5.0\r\n(Android 15)\tMobile"});
   const sessionStorage = fakeStorage();
   const localStorage = fakeStorage();
   const window = createWindow();
-  const events = [];
-  window.addEventListener("mobview-useragent", (event) => events.push(event.detail), true);
+  const {events, leakedPublic} = attachHandshakeListener(window);
 
   runContentScript(storageScript, {chrome, sessionStorage, localStorage, window});
   await settle();
@@ -141,6 +163,7 @@ test("storage script sanitizes non-ASCII, control-char, and multiline UA in chro
   const stored = sessionStorage.items["mobview-useragent"];
   assert.equal(stored, "Mozilla/5.0 (Android 15) Mobile");
   assert.deepEqual(events, ["Mozilla/5.0 (Android 15) Mobile"]);
+  assert.deepEqual(leakedPublic, []);
 });
 
 test("page script hides CustomEvent from bubble listeners and keeps UA in a private closure", async () => {
@@ -1592,4 +1615,217 @@ test("buildUAData brands match core.parseChromiumHints for non-standard Chrome/E
     const high = structuredClone(await env.navigator.userAgentData.getHighEntropyValues(["uaFullVersion"]));
     assert.equal(high.uaFullVersion, expectedFullVersion, ua);
   }
+});
+
+test("page script re-entry guard preserves native originals and NavigatorUAData across reused Window navigations", async (t) => {
+  /* 1. Cold load with desktop custom UA on reused Window preserves native maxTouchPoints=0 and restores native descriptors */
+  const desktopChromeUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+  const {chrome: fxChrome, storageScript, pageScript} = await registeredScripts({useragent: desktopChromeUA});
+  const env1 = createWebIDLNavigator({
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:144.0) Gecko/20100101 Firefox/144.0",
+    platform: "Win32",
+    maxTouchPoints: 0,
+    oscpu: "Windows NT 10.0; Win64; x64"
+  });
+  const navKeys = ["userAgent", "appVersion", "platform", "vendor", "maxTouchPoints", "oscpu", "userAgentData"];
+  const origDescs1 = captureDescriptors(env1.Navigator.prototype, navKeys);
+  const win1 = createWindow();
+  const sess1 = fakeStorage();
+
+  /* Run #1 (initial about:blank) applies mobile fallback (maxTouchPoints=5) before storage resolves */
+  runContentScript(pageScript, {navigator: env1.navigator, Navigator: env1.Navigator, sessionStorage: sess1, window: win1});
+  assert.equal(env1.navigator.maxTouchPoints, 5);
+
+  /* Run #2 (same-origin navigation reusing Window) must bail out instead of snapshotting Run #1's spoofed state */
+  runContentScript(pageScript, {navigator: env1.navigator, Navigator: env1.Navigator, sessionStorage: sess1, window: win1});
+  runContentScript(storageScript, {chrome: fxChrome, sessionStorage: sess1, localStorage: fakeStorage(), window: win1});
+  await settle();
+
+  assert.equal(env1.navigator.userAgent, desktopChromeUA);
+  assert.equal(env1.navigator.maxTouchPoints, 0);
+
+  /* 2. Chrome reused Window transitioning non-Chromium UA -> Chromium UA preserves native NavigatorUAData */
+  const {outputDir} = buildChromeTemp(t);
+  const fxUA = "Mozilla/5.0 (Android 15; Mobile; rv:158.0) Gecko/158.0 Firefox/158.0";
+  const cr = await registeredScripts({useragent: fxUA}, outputDir);
+  const env2 = createWebIDLNavigator({
+    userAgentData: {brands: [{brand: "Chromium", version: "140"}], mobile: false, platform: "Windows"}
+  });
+  const origNavDescs2 = captureDescriptors(env2.Navigator.prototype, navKeys);
+  const uaDataKeys = ["brands", "mobile", "platform", "toJSON", "getHighEntropyValues"];
+  const origUADataDescs2 = captureDescriptors(env2.NavigatorUAData.prototype, uaDataKeys);
+  const win2 = createWindow();
+  const sess2 = fakeStorage();
+
+  runContentScript(cr.pageScript, {
+    navigator: env2.navigator,
+    Navigator: env2.Navigator,
+    NavigatorUAData: env2.NavigatorUAData,
+    sessionStorage: sess2,
+    window: win2,
+    dir: outputDir
+  });
+  const isolatedCtx = runContentScript(cr.storageScript, {
+    chrome: cr.chrome,
+    sessionStorage: sess2,
+    localStorage: fakeStorage(),
+    window: win2,
+    dir: outputDir
+  });
+  await settle();
+  assert.equal(env2.navigator.userAgent, fxUA);
+  assert.equal(env2.navigator.userAgentData, undefined);
+
+  /* Switch stored UA to Chrome Android, re-inject both scripts on reused Window */
+  cr.state.storage.useragent = CHROME;
+  runContentScript(cr.pageScript, {
+    navigator: env2.navigator,
+    Navigator: env2.Navigator,
+    NavigatorUAData: env2.NavigatorUAData,
+    sessionStorage: sess2,
+    window: win2,
+    dir: outputDir
+  });
+  runContentScript(cr.storageScript, {
+    chrome: cr.chrome,
+    sessionStorage: sess2,
+    localStorage: fakeStorage(),
+    window: win2,
+    context: isolatedCtx,
+    dir: outputDir
+  });
+  await settle();
+
+  assert.equal(env2.navigator.userAgent, CHROME);
+  assert.ok(env2.navigator.userAgentData);
+  assert.equal(Object.getPrototypeOf(env2.navigator.userAgentData), env2.NavigatorUAData.prototype);
+  assert.equal(env2.navigator.userAgentData.mobile, true);
+  assert.equal(env2.navigator.userAgentData.platform, "Android");
+
+  /* Out-of-order async storage.local.get on reused ISOLATED world cannot let stale Run #1 overwrite Run #2 */
+  let releaseFirstGet = null;
+  const origGet = cr.chrome.storage.local.get.bind(cr.chrome.storage.local);
+  let holdFirst = true;
+  cr.chrome.storage.local.get = (keys, cb) => {
+    if (holdFirst) {
+      holdFirst = false;
+      return new Promise((resolve) => {
+        releaseFirstGet = () => {
+          cb({sites: ["naver.com"], useragent: "Stale-Run1-UA"});
+          resolve({sites: ["naver.com"], useragent: "Stale-Run1-UA"});
+        };
+      });
+    }
+    return origGet(keys, cb);
+  };
+  cr.state.storage.useragent = "Fresh-Run2-UA";
+  runContentScript(cr.storageScript, {chrome: cr.chrome, sessionStorage: sess2, localStorage: fakeStorage(), window: win2, context: isolatedCtx, dir: outputDir});
+  runContentScript(cr.storageScript, {chrome: cr.chrome, sessionStorage: sess2, localStorage: fakeStorage(), window: win2, context: isolatedCtx, dir: outputDir});
+  await settle();
+  assert.equal(env2.navigator.userAgent, "Fresh-Run2-UA");
+  releaseFirstGet();
+  await settle();
+  assert.equal(env2.navigator.userAgent, "Fresh-Run2-UA");
+  assert.equal(sess2.items["mobview-useragent"], "Fresh-Run2-UA");
+
+  /* applyUA(null) on unenabled frame still restores exact native descriptors after double-injection */
+  cr.chrome.storage.local.get = origGet;
+  const blockedWin = createWindow({isSubframe: true, sameOriginTop: false, ancestorOrigins: ["https://desktop.com"], hostname: "naver.com"});
+  const env3 = createWebIDLNavigator({
+    userAgentData: {brands: [{brand: "Chromium", version: "140"}], mobile: false, platform: "Windows"}
+  });
+  const origNav3 = captureDescriptors(env3.Navigator.prototype, navKeys);
+  const origUAData3 = captureDescriptors(env3.NavigatorUAData.prototype, uaDataKeys);
+  const sess3 = fakeStorage({"mobview-useragent": CHROME});
+  runContentScript(cr.pageScript, {navigator: env3.navigator, Navigator: env3.Navigator, NavigatorUAData: env3.NavigatorUAData, sessionStorage: sess3, window: blockedWin, dir: outputDir});
+  runContentScript(cr.pageScript, {navigator: env3.navigator, Navigator: env3.Navigator, NavigatorUAData: env3.NavigatorUAData, sessionStorage: sess3, window: blockedWin, dir: outputDir});
+  runContentScript(cr.storageScript, {chrome: cr.chrome, sessionStorage: sess3, localStorage: fakeStorage(), window: blockedWin, dir: outputDir});
+  await settle();
+  assertDescriptorsEqual(env3.Navigator.prototype, origNav3, navKeys);
+  assertDescriptorsEqual(env3.NavigatorUAData.prototype, origUAData3, uaDataKeys);
+  assert.notEqual(Object.getOwnPropertyDescriptor(env1.Navigator.prototype, "userAgent").get, origDescs1.userAgent.get);
+  assert.ok(origNavDescs2.userAgent && origUADataDescs2.brands);
+});
+
+test("same-origin about:blank and blob popups embedding same-origin iframes stay spoofed on Firefox without ancestorOrigins", async () => {
+  const {chrome, context, storageScript, pageScript} = await registeredScripts({useragent: "Custom-Popup-UA"});
+
+  for (const popupCase of [
+    {
+      name: "about:blank same-origin popup",
+      winOpts: {isSubframe: true, sameOriginTop: true, topHostname: "", topLocationOrigin: "null", topOrigin: "https://m.naver.com", ancestorOrigins: null, hostname: "m.naver.com"},
+      tabUrl: "about:blank",
+      expectSpoofed: true
+    },
+    {
+      name: "blob: same-origin popup",
+      winOpts: {isSubframe: true, sameOriginTop: true, topHostname: "", topLocationOrigin: "https://m.naver.com", topOrigin: "https://m.naver.com", ancestorOrigins: null, hostname: "m.naver.com"},
+      tabUrl: "blob:https://m.naver.com/550e8400-e29b-41d4-a716-446655440000",
+      expectSpoofed: true
+    },
+    {
+      name: "opaque about:blank top fails closed",
+      winOpts: {isSubframe: true, sameOriginTop: true, topHostname: "", topLocationOrigin: "null", topOrigin: "null", ancestorOrigins: null, hostname: "m.naver.com"},
+      tabUrl: "about:blank",
+      expectSpoofed: false
+    }
+  ]) {
+    const nav = desktopNavigator();
+    const win = createWindow(popupCase.winOpts);
+    const sess = fakeStorage({"mobview-useragent": "Custom-Popup-UA"});
+    runContentScript(pageScript, {navigator: nav, sessionStorage: sess, window: win});
+    runContentScript(storageScript, {
+      chrome,
+      sessionStorage: sess,
+      localStorage: fakeStorage(),
+      window: win,
+      sender: {tab: {id: 1, url: popupCase.tabUrl}}
+    });
+    await settle();
+
+    if (popupCase.expectSpoofed) {
+      assert.equal(nav.userAgent, "Custom-Popup-UA", popupCase.name);
+      assert.equal(sess.items["mobview-useragent"], "Custom-Popup-UA", popupCase.name);
+    } else {
+      assert.notEqual(nav.userAgent, "Custom-Popup-UA", popupCase.name);
+      assert.notEqual(nav.userAgent, context.defaults.useragent, popupCase.name);
+      assert.equal("mobview-useragent" in sess.items, false, popupCase.name);
+    }
+  }
+});
+
+test("only the newest isolated run consumes ready when MAIN starts late without sessionStorage", async () => {
+  const {chrome, storageScript, pageScript} = await registeredScripts({useragent: "Latest-UA"});
+  for (const waitForStorage of [false, true]) {
+    const window = createWindow();
+    const navigator = desktopNavigator();
+    const sessionStorage = fakeStorage({}, {blocked: true});
+    const args = {chrome, window, sessionStorage, localStorage: fakeStorage()};
+    const context = runContentScript(storageScript, args);
+    runContentScript(storageScript, {...args, context});
+    if (waitForStorage) await settle();
+    runContentScript(pageScript, {navigator, window, sessionStorage});
+    await settle();
+    assert.equal(navigator.userAgent, "Latest-UA");
+  }
+});
+
+test("re-entry pings never replace an acknowledged UA with a page-writable session value", async () => {
+  const {chrome, state, storageScript, pageScript} = await registeredScripts({useragent: "Saved-UA"});
+  const window = createWindow();
+  const navigator = desktopNavigator();
+  const sessionStorage = fakeStorage();
+  const args = {chrome, window, sessionStorage, localStorage: fakeStorage()};
+  runContentScript(pageScript, {navigator, window, sessionStorage});
+  const context = runContentScript(storageScript, args);
+  await settle();
+  assert.equal(navigator.userAgent, "Saved-UA");
+  sessionStorage.setItem("mobview-useragent", "Stale-UA");
+  assert.equal(window.dispatchEvent(new window.CustomEvent("mobview-ping", {cancelable: true})), false);
+  runContentScript(pageScript, {navigator, window, sessionStorage});
+  assert.equal(navigator.userAgent, "Saved-UA");
+  state.storage.useragent = "New-UA";
+  runContentScript(storageScript, {...args, context});
+  await settle();
+  assert.equal(navigator.userAgent, "New-UA");
 });

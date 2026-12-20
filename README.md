@@ -22,7 +22,7 @@ Requires Firefox 140+ (142+ on Android) or Chrome 119+.
 
 ## Build & Test
 
-Requires Node.js 20+.
+Requires Node.js 20.19+.
 
 ```sh
 npm install
@@ -41,6 +41,6 @@ Based on **[Mobile View Switcher](https://addons.mozilla.org/firefox/addon/mobil
 
 Key changes from Mobile View Switcher:
 - Per-site mobile mode (toolbar toggle or manual URL/host input in Options) instead of global switching, with per-tab ON/OFF icons and dark mode.
-- Content scripts and request rules run only on enabled sites, with bidirectional third-party iframe isolation.
+- Content scripts and request rules run only on enabled sites (with exact-host scoping for IPs and single-label hosts like `localhost`), with bidirectional third-party iframe isolation.
 - Browser-specific default mobile User-Agents, Chrome `Sec-CH-UA*` / `navigator.userAgentData` alignment, and instant User-Agent updates with ASCII validation.
 - Working "Bypass cache when reloading" option; removed `contextMenus`, keyboard shortcut, `m.` auto-redirect, and welcome/donation pages.

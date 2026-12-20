@@ -28,12 +28,23 @@ var options = (function () {
   let dirty = false;
   let resetPending = false;
   let lastSent = null;
+  let staleDisplay = null;
   const clientId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
     : Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
   let requestSeq = 0;
   let pendingRequestId = null;
+  let bypassRequestSeq = 0;
+  let pendingBypassSeq = 0;
+  let isComposingUA = false;
   let pendingRemoval = null;
+  /*  */
+  const isActivelyFocused = function (el) {
+    if (document.activeElement !== el) return false;
+    if (document.visibilityState === "hidden") return false;
+    if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
+    return true;
+  };
   /*  */
   const clearTimer = function () {
     if (timer !== null) {
@@ -137,10 +148,15 @@ var options = (function () {
     }
   };
   /*  */
-  const schedule = function () {
+  const schedule = function (e) {
     const el = document.getElementById("useragent");
     clearTimer();
     resetPending = false;
+    staleDisplay = null;
+    if (isComposingUA || (e && e.isComposing)) {
+      dirty = el.value !== lastSent;
+      return;
+    }
     if (isPrintableAscii(el.value)) setInvalid(el, false, false);
     if (el.value === lastSent) {
       dirty = false;
@@ -156,12 +172,21 @@ var options = (function () {
   };
   /*  */
   const flush = function (opts) {
-    if (!loaded && !dirty) return;
+    if (isComposingUA || (!loaded && !dirty)) return;
     opts = opts || {};
     const commit = Boolean(opts.commit);
     const allowEmpty = opts.allowEmpty !== false;
     const el = document.getElementById("useragent");
     clearTimer();
+    /* A focused, untouched field may still display the value from before another tab saved. */
+    if (staleDisplay !== null) {
+      const unchanged = !dirty && el.value === staleDisplay;
+      staleDisplay = null;
+      if (unchanged) {
+        el.value = lastSent;
+        return;
+      }
+    }
     if (!allowEmpty && el.value.trim() === "") return;
     const cleaned = normalizeUA(el.value);
     const trimmed = cleaned.trim();
@@ -194,11 +219,12 @@ var options = (function () {
       "useragent",
       {"useragent": trimmed, "clientId": clientId, "requestId": reqId},
       function (err, response) {
-        if ((err || (response && response.ok === false)) && pendingRequestId === reqId) {
+        if ((err || !response || response.ok === false) && pendingRequestId === reqId) {
           pendingRequestId = null;
           lastSent = null;
           dirty = true;
           resetPending = false;
+          setInvalid(el, true, true, "Error: Could not apply User-Agent string.");
         }
       }
     );
@@ -206,8 +232,10 @@ var options = (function () {
   /*  */
   return {
     "renderSettings": function (e) {
-      document.getElementById("bypass-cache").checked = e.bypassCache;
-      /*  */
+      if (pendingBypassSeq === 0 && e && typeof e.bypassCache === "boolean") {
+        document.getElementById("bypass-cache").checked = e.bypassCache;
+      }
+      if (!e || typeof e.useragent !== "string") return;
       if (pendingRequestId !== null) {
         const isMine = Boolean(e && e.clientId === clientId && e.requestId === pendingRequestId);
         if (!isMine) return;
@@ -215,17 +243,20 @@ var options = (function () {
       }
       /*  */
       const el = document.getElementById("useragent");
-      const focused = document.activeElement === el;
+      const focused = isActivelyFocused(el);
       const isInvalid = el.getAttribute("aria-invalid") === "true";
-      if ((!loaded && !dirty) || (resetPending && el.value.trim() === "") || (!focused && timer === null && !dirty && !isInvalid)) {
-        el.value = e.useragent;
+      lastSent = e.useragent;
+      if (isComposingUA) return;
+      const clean = timer === null && !dirty && !isInvalid;
+      if ((!loaded && !dirty) || (resetPending && el.value.trim() === "") || (!focused && clean)) {
+        el.value = lastSent;
         setInvalid(el, false, false);
         loaded = true;
         dirty = false;
         resetPending = false;
-        lastSent = e.useragent;
-      } else if (lastSent === "") {
-        lastSent = e.useragent;
+        staleDisplay = null;
+      } else {
+        staleDisplay = clean && focused && normalizeUA(el.value).trim() !== lastSent ? el.value : null;
       }
     },
     "showUserAgentInvalid": function (data) {
@@ -275,13 +306,18 @@ var options = (function () {
           button.textContent = "Remove";
           button.setAttribute("aria-label", "Remove " + site);
           button.addEventListener("click", function () {
-            pendingRemoval = {
+            const removal = {
               "site": site,
               "index": idx,
               "button": button,
               "hadFocus": document.activeElement === button
             };
-            background.send("removeSite", {"site": site});
+            pendingRemoval = removal;
+            background.send("removeSite", {"site": site}, function (err, resp) {
+              if ((err || !resp || !resp.ok) && pendingRemoval === removal) {
+                pendingRemoval = null;
+              }
+            });
           });
           /*  */
           li.append(span, button);
@@ -307,12 +343,29 @@ var options = (function () {
       if (useragent.getAttribute("aria-invalid") === null) {
         useragent.setAttribute("aria-invalid", "false");
       }
-      document.getElementById("bypass-cache").addEventListener("change", function (e) {
-        background.send("bypassCache", {"bypassCache": e.target.checked});
+      const bypassEl = document.getElementById("bypass-cache");
+      bypassEl.addEventListener("change", function (e) {
+        const next = Boolean(e.target.checked);
+        const seq = ++bypassRequestSeq;
+        pendingBypassSeq = seq;
+        background.send("bypassCache", {"bypassCache": next}, function (err, resp) {
+          if (pendingBypassSeq === seq) pendingBypassSeq = 0;
+          if ((err || !resp || !resp.ok) && bypassRequestSeq === seq) {
+            bypassEl.checked = resp && typeof resp.bypassCache === "boolean" ? resp.bypassCache : !next;
+          }
+        });
+      });
+      useragent.addEventListener("compositionstart", function () {
+        isComposingUA = true;
+        clearTimer();
+      });
+      useragent.addEventListener("compositionend", function () {
+        isComposingUA = false;
+        schedule();
       });
       useragent.addEventListener("keydown", function (e) {
         if (e.key === "Enter") {
-          if (e.isComposing || e.keyCode === 229) return;
+          if (isComposingUA || e.isComposing || e.keyCode === 229) return;
           e.preventDefault();
           flush({"commit": true, "allowEmpty": true});
         }
@@ -363,35 +416,52 @@ var options = (function () {
             if (typeof siteInput.focus === "function") siteInput.focus();
             return;
           }
+          const submittedValue = siteInput.value;
+          const activeAtSubmit = document.activeElement;
+          const shouldRefocusSiteInput = function () {
+            const active = document.activeElement;
+            return !active || active === document.body || active === siteInput || active === addButton || active === activeAtSubmit;
+          };
           let settled = false;
           addButton.disabled = true;
           try {
-            background.send("addSite", {"site": siteInput.value}, function (err, resp) {
+            background.send("addSite", {"site": submittedValue}, function (err, resp) {
               settled = true;
               addButton.disabled = false;
+              const unchanged = siteInput.value === submittedValue;
               if (err || !resp || !resp.ok) {
-                let msg = invalidSiteMsg;
-                if (resp && resp.reason === "duplicate" && resp.site) {
+                let msg = "Error: Could not add site.";
+                if (resp && resp.reason === "invalid") {
+                  msg = invalidSiteMsg;
+                } else if (resp && resp.reason === "duplicate" && resp.site) {
                   msg = "Error: " + resp.site + " is already in the list.";
                 } else if (resp && resp.reason === "covered" && resp.site && resp.by) {
                   msg = "Error: " + resp.site + " is already covered by " + resp.by + ".";
-                } else if (resp && resp.reason === "apply") {
-                  msg = "Error: Could not add site.";
                 }
-                setInvalid(siteInput, true, true, msg);
-                if (typeof siteInput.focus === "function") siteInput.focus();
+                if (unchanged) {
+                  setInvalid(siteInput, true, true, msg);
+                  if (shouldRefocusSiteInput() && typeof siteInput.focus === "function") siteInput.focus();
+                } else {
+                  announceStatus(msg);
+                }
                 return;
               }
-              siteInput.value = "";
-              setInvalid(siteInput, false, false, "");
+              if (unchanged) {
+                siteInput.value = "";
+                setInvalid(siteInput, false, false, "");
+              }
               if (resp.site) announceStatus("Added " + resp.site + ".");
-              if (typeof siteInput.focus === "function") siteInput.focus();
+              if (shouldRefocusSiteInput() && typeof siteInput.focus === "function") siteInput.focus();
             });
           } catch (sendErr) {
             if (!settled) {
               addButton.disabled = false;
-              setInvalid(siteInput, true, true, "Error: Could not add site.");
-              if (typeof siteInput.focus === "function") siteInput.focus();
+              if (siteInput.value === submittedValue) {
+                setInvalid(siteInput, true, true, "Error: Could not add site.");
+                if (shouldRefocusSiteInput() && typeof siteInput.focus === "function") siteInput.focus();
+              } else {
+                announceStatus("Error: Could not add site.");
+              }
             }
           }
         });

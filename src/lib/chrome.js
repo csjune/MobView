@@ -237,6 +237,17 @@ app.contentscripts = {
   "unregister": function (ids) {
     return ids ? chrome.scripting.unregisterContentScripts({"ids": ids}) : chrome.scripting.unregisterContentScripts();
   },
+  "siblingHosts": function (tabId, labels) {
+    return chrome.scripting.executeScript({
+      "target": {"tabId": tabId, "allFrames": true},
+      "injectImmediately": true,
+      "args": [labels],
+      "func": function (labels) {
+        const host = location.hostname.toLowerCase().replace(/\.+$/, "");
+        return labels.some(function (label) {return host.endsWith("." + label);}) ? host : "";
+      }
+    }).catch(function () {return null;});
+  },
   "clearTabStorage": function (tabId) {
     return chrome.scripting.executeScript({
       "target": {"tabId": tabId, "allFrames": true},
@@ -274,15 +285,49 @@ app.contentscripts = {
 };
 
 app.netrequest = {
-  /* MobView is the only owner of dynamic rules, so every update swaps the whole set atomically */
-  "replace": async function (rules) {
-    const current = await chrome.declarativeNetRequest.getDynamicRules();
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      "removeRuleIds": current.map(function (e) {return e.id}),
+  get topDomains () {
+    if (!app.backgroundWorker) return false;
+    const dnr = chrome.declarativeNetRequest;
+    return Boolean(dnr.RuleConditionKeys?.TOP_DOMAINS);
+  },
+  "swap": function (current, rules) {
+    return {
+      "removeRuleIds": current.map(function (rule) {return rule.id;}),
       "addRules": rules.map(function (rule, index) {
-        return {"id": index + 1, "priority": 1, "action": rule.action, "condition": rule.condition};
+        return {"id": index + 1, "priority": 1, ...rule};
       })
-    });
+    };
+  },
+  "includeTab": async function (tabId) {
+    const dnr = chrome.declarativeNetRequest;
+    const rules = await dnr.getSessionRules();
+    const guard = rules.find(function (rule) {return rule.condition.tabIds;});
+    if (!guard) return [];
+    const ids = guard.condition.tabIds;
+    const remaining = ids.filter(function (id) {return id !== tabId;});
+    if (remaining.length !== ids.length) {
+      guard.condition.tabIds = remaining;
+      await dnr.updateSessionRules({"removeRuleIds": [guard.id], "addRules": remaining.length ? [guard] : []});
+    }
+    return remaining;
+  },
+  "replaceSession": async function (rules) {
+    const current = await chrome.declarativeNetRequest.getSessionRules();
+    if (!current.length && !rules.length) return;
+    await chrome.declarativeNetRequest.updateSessionRules(app.netrequest.swap(current, rules));
+  },
+  /* Each ruleset is atomic separately. Undo the dynamic swap if the session swap fails. */
+  "replace": async function ({dynamic, session}) {
+    const dnr = chrome.declarativeNetRequest;
+    const current = await dnr.getDynamicRules();
+    const update = app.netrequest.swap(current, dynamic);
+    await dnr.updateDynamicRules(update);
+    try {
+      await app.netrequest.replaceSession(session);
+    } catch (err) {
+      await dnr.updateDynamicRules(app.netrequest.swap(update.addRules, current));
+      throw err;
+    }
   }
 };
 

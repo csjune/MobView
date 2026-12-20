@@ -60,6 +60,17 @@ var core = {
   "isExactHost": function (site) {
     return Boolean(site) && (core.isIpv6(site) || core.isIpv4(site) || site.indexOf(".") === -1);
   },
+  "isSingleLabelHost": function (site) {
+    return Boolean(site) && !core.isIpv6(site) && site.indexOf(".") === -1;
+  },
+  "isLoopbackHost": function (site) {
+    const host = core.normalizeHostname(site);
+    if (!host) return false;
+    return host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host === "[::1]" ||
+      (core.isIpv4(host) && host.startsWith("127."));
+  },
   "matchesHost": function (hostname, site) {
     const host = core.normalizeHostname(hostname);
     const target = core.normalizeHostname(site);
@@ -154,16 +165,16 @@ var core = {
       }
     };
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return parseHttpUrl(trimmed);
-    if (trimmed.startsWith("//")) return parseHttpUrl("http:" + trimmed);
-    if (trimmed[0] === "[") return parseHttpUrl("http://" + trimmed);
-    if (trimmed.indexOf("/") === -1 && (trimmed.match(/:/g) || []).length >= 2) {
-      return parseHttpUrl("http://[" + trimmed + "]");
+    const address = trimmed.replace(/^\/\//, "");
+    if (!address || /^[\\/]/.test(address) || /^\d+$/.test(address)) return "";
+    if (address[0] === "[") return parseHttpUrl("http://" + address);
+    const authority = address.split(/[/?#]/, 1)[0];
+    if (authority === address && (authority.match(/:/g) || []).length >= 2) {
+      return parseHttpUrl("http://[" + address + "]");
     }
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\d{1,5}(?:[/?#]|$)/.test(trimmed)) {
-      return "";
-    }
-    if (/^\d+$/.test(trimmed)) return "";
-    return parseHttpUrl("http://" + trimmed);
+    /* Check the whole authority, not just names which also happen to be valid URI schemes. */
+    if (authority.includes(":") && !/^(?:localhost|[^:.]+(?:\.[^:.]+)+\.?):\d{1,5}$/i.test(authority)) return "";
+    return parseHttpUrl("http://" + address);
   },
   "isEnabled": function (url) {
     return core.findEnabledSite(url) !== null;
@@ -258,40 +269,119 @@ var core = {
     "ua-arch", "ua-bitness", "ua-form-factors", "ua-full-version",
     "ua-full-version-list", "ua-model", "ua-platform-version", "ua-wow64"
   ],
-  "buildRuleSet": function (sites, action, extraCondition) {
-    const withExtra = function (cond) {
-      return extraCondition ? Object.assign({}, extraCondition, cond) : cond;
+  "headerActions": function () {
+    const ua = config.useragent;
+    const action = function (headers) {
+      return {
+        "type": "modifyHeaders",
+        "requestHeaders": [{"operation": "set", "header": "user-agent", "value": ua}].concat(headers)
+      };
     };
-    return [
-      {
-        /* top-level documents of the sites */
-        "action": action,
-        "condition": withExtra({
-          "requestDomains": sites,
-          "resourceTypes": ["main_frame"]
-        })
-      },
-      {
-        /* sub_frames of the sites only when initiated by an enabled site, so an enabled
-           site embedded in a desktop page stays desktop, matching its JS userAgent */
-        "action": action,
-        "condition": withExtra({
-          "requestDomains": sites,
-          "initiatorDomains": sites,
-          "resourceTypes": ["sub_frame"]
-        })
-      },
-      {
-        /* subresources initiated by the sites' pages (frame types excluded).
-           Note: DNR has no topFrameDomains condition, so subresources initiated by an
-           enabled-origin iframe embedded inside a desktop top page still match initiatorDomains. */
-        "action": action,
-        "condition": withExtra({
-          "initiatorDomains": sites,
-          "excludedResourceTypes": ["main_frame", "sub_frame"]
-        })
+    if (!app.backgroundWorker) return {"plain": action([])};
+    const remove = function (hint) {return {"operation": "remove", "header": "sec-ch-" + hint};};
+    const high = core.highEntropyHints.map(remove);
+    const plain = action(core.lowEntropyHints.map(remove).concat(high));
+    const hints = core.parseChromiumHints(ua);
+    if (!hints) return {"plain": plain};
+    const secure = action([
+      {"operation": "set", "header": "sec-ch-ua", "value": hints.secChUa},
+      {"operation": "set", "header": "sec-ch-ua-mobile", "value": hints.mobile},
+      {"operation": "set", "header": "sec-ch-ua-platform", "value": hints.platform}
+    ].concat(high));
+    return {"plain": plain, "secure": secure};
+  },
+  /* Exact single-label documents and same-host requests work at browser startup.
+     Cross-site requests need the frame guards below AND a tab (session-only condition).
+     Preinstall these rules: tabs.onUpdated can fire after the parser starts fetching. */
+  "buildRequestRules": function ({tabs, siblings, desktop}) {
+    const sites = config.sites;
+    const dynamic = [];
+    const session = [];
+    if (!sites.length) return {dynamic, session};
+    const domains = sites.filter(function (site) {return !core.isSingleLabelHost(site);});
+    const labels = sites.filter(core.isSingleLabelHost);
+    const {plain, secure} = core.headerActions();
+    const crossSite = {
+      "initiatorDomains": labels,
+      "domainType": "thirdParty",
+      "excludedTabIds": [chrome.tabs.TAB_ID_NONE]
+    };
+    /* An explicitly enabled shop.dev belongs to the ordinary domain rules even if
+       the single-label host dev is also enabled. Never apply both sets of headers. */
+    const excluded = domains.concat(siblings);
+    if (excluded.length) crossSite.excludedInitiatorDomains = excluded;
+    const fromEnabled = function (action, target) {
+      if (domains.length) dynamic.push({action, "condition": {...target, "initiatorDomains": domains}});
+      if (labels.length) session.push({action, "condition": {...target, ...crossSite}});
+    };
+    const frames = function (action, target) {
+      /* Firefox may still inherit the old document's guard during top-level navigation. */
+      dynamic.push({"priority": 3, action, "condition": {...target, "resourceTypes": ["main_frame"]}});
+      fromEnabled(action, {...target, "resourceTypes": ["sub_frame"]});
+    };
+    const resources = function (action, target) {
+      fromEnabled(action, {...target, "excludedResourceTypes": ["main_frame", "sub_frame"]});
+    };
+    if (domains.length) {
+      if (!secure) {
+        frames(plain, {"requestDomains": domains});
+      } else {
+        frames(secure, {"urlFilter": "|https://", "requestDomains": domains});
+        const loopback = domains.filter(core.isLoopbackHost);
+        const remote = domains.filter(function (site) {return !core.isLoopbackHost(site);});
+        if (remote.length) frames(plain, {"urlFilter": "|http://", "requestDomains": remote});
+        if (loopback.length) frames(secure, {"urlFilter": "|http://", "requestDomains": loopback});
       }
-    ];
+    }
+    if (!secure) {
+      resources(plain, {});
+    } else {
+      resources(secure, {"urlFilter": "|https://"});
+      /* Hints depend on the destination, even for an external resource. RE2 has no
+         negative lookahead: exclude the canonical numeric 127.* prefix in stages,
+         keeping DNS names like 127.example.com in the plain HTTP group. */
+      resources(plain, {
+        "regexFilter": "^http://([^1]|1[^2]|12[^7]|127[^.]|127\\.[0-9.]*[^0-9.:/])",
+        "excludedRequestDomains": ["localhost", "[::1]"]
+      });
+      resources(secure, {
+        "regexFilter": "^http://(127\\.[0-9.]+|\\[::1\\]|([^/:]+\\.)?localhost)(:[0-9]+)?/"
+      });
+    }
+    /* allowAllRequests only suppresses MobView's lower-priority rules. A desktop
+       document keeps its whole subtree native, even if it embeds an enabled URL. */
+    const guardFrame = function (regexFilter, exceptDomains) {
+      const condition = {regexFilter, "resourceTypes": ["main_frame", "sub_frame"]};
+      if (exceptDomains.length) condition.excludedRequestDomains = exceptDomains;
+      dynamic.push({"priority": 2, "action": {"type": "allowAllRequests"}, condition});
+    };
+    guardFrame("^https?://", sites);
+    /* A pre-existing desktop tab may already contain an enabled iframe. Suppress
+       self requests too, not just the third-party requests in the session rules. */
+    const guardRequests = function (scope) {
+      session.push({
+        "priority": 2, "action": {"type": "allow"},
+        "condition": {...scope, "excludedResourceTypes": ["main_frame"]}
+      });
+    };
+    if (app.netrequest.topDomains) guardRequests({"excludedTopDomains": sites});
+    if (desktop.length) guardRequests({"topDomains": desktop});
+    if (tabs.length) guardRequests({"tabIds": tabs});
+    labels.forEach(function (host) {
+      for (const scheme of ["https", "http"]) {
+        const action = secure && (scheme === "https" || core.isLoopbackHost(host)) ? secure : plain;
+        const urlFilter = "|" + scheme + "://" + host + "^";
+        frames(action, {urlFilter});
+        /* No registrable parent exists for a single label, so firstParty here
+           requires the same host. The session rules above require thirdParty. */
+        dynamic.push({action, "condition": {urlFilter, "domainType": "firstParty", "excludedResourceTypes": ["main_frame"]}});
+      }
+      /* excludedRequestDomains and initiatorDomains include all suffix matches.
+         Guard subdomains separately, except independently enabled ones. */
+      const exceptions = domains.filter(function (domain) {return domain.endsWith("." + host);});
+      guardFrame("^https?://[^/:]+\\." + host + "\\.?(:|/|$)", exceptions);
+    });
+    return {dynamic, session};
   },
   "queue": Promise.resolve(),
   "serial": function (task) {
@@ -373,51 +463,60 @@ var core = {
       if (toRegister.length) await app.contentscripts.register(toRegister);
     },
     "netrequest": async function () {
-      const sites = config.sites;
-      if (!sites.length) {
-        await app.netrequest.replace([]);
-        return;
-      }
-      /*  */
-      const ua = config.useragent;
-      const uaHeader = {"operation": "set", "header": "user-agent", "value": ua};
-      if (!app.backgroundWorker) {
-        await app.netrequest.replace(core.buildRuleSet(sites, {
-          "type": "modifyHeaders",
-          "requestHeaders": [uaHeader]
-        }));
-        return;
-      }
-      /*  */
-      const removeHeaders = function (list) {
-        return list.map(function (hint) {
-          return {"operation": "remove", "header": "sec-ch-" + hint};
-        });
-      };
-      // Chromium can send its real desktop identity in addition to the User-Agent header.
-      const removeAllAction = {
-        "type": "modifyHeaders",
-        "requestHeaders": [uaHeader].concat(removeHeaders(core.lowEntropyHints.concat(core.highEntropyHints)))
-      };
-      const hints = core.parseChromiumHints(ua);
-      if (!hints) {
-        await app.netrequest.replace(core.buildRuleSet(sites, removeAllAction));
-        return;
-      }
-      /*  */
-      const httpsAction = {
-        "type": "modifyHeaders",
-        "requestHeaders": [
-          uaHeader,
-          {"operation": "set", "header": "sec-ch-ua", "value": hints.secChUa},
-          {"operation": "set", "header": "sec-ch-ua-mobile", "value": hints.mobile},
-          {"operation": "set", "header": "sec-ch-ua-platform", "value": hints.platform}
-        ].concat(removeHeaders(core.highEntropyHints))
-      };
-      const rules = core.buildRuleSet(sites, httpsAction, {"urlFilter": "|https://"})
-        .concat(core.buildRuleSet(sites, removeAllAction, {"urlFilter": "|http://"}));
-      await app.netrequest.replace(rules);
+      core.excludedTabs = null;
+      const exclusions = await core.existingFrameExclusions();
+      await app.netrequest.replace(core.buildRequestRules(exclusions));
+      core.excludedTabs = exclusions.tabs;
     }
+  },
+  /* Chromium records allowAllRequests on navigation, not retroactively on ruleset
+     replacement. Only session rules need the exceptions for existing documents. */
+  "existingFrameExclusions": async function () {
+    const labels = config.sites.filter(core.isSingleLabelHost);
+    /* With top-domain filtering, ordinary sites need no per-tab inspection. */
+    if (!app.backgroundWorker || !config.sites.length || (!labels.length && app.netrequest.topDomains)) {
+      return {"tabs": [], "siblings": [], "desktop": []};
+    }
+    const open = await core.matchingTabs(function (tab) {return core.getHostname(tab.url);});
+    const siblings = new Set();
+    const desktop = new Set();
+    const excluded = await Promise.all(open.map(async function (tab) {
+      if (!core.isEnabled(tab.url)) {
+        if (!app.netrequest.topDomains) return tab.id;
+        const host = core.getHostname(tab.url);
+        if (labels.some(function (label) {return host.endsWith("." + label);})) {
+          /* topDomains includes descendants. Do not suppress an explicitly enabled child. */
+          if (config.sites.some(function (site) {return site.endsWith("." + host);})) return tab.id;
+          desktop.add(host);
+        }
+        return;
+      }
+      if (!labels.length) return;
+      const frames = await core.withTimeout(app.contentscripts.siblingHosts(tab.id, labels), core.storageSyncTimeout);
+      if (!frames) return tab.id;
+      for (const frame of frames) {
+        const host = core.normalizeHostname(frame.result);
+        if (host && !config.sites.some(function (site) {return core.matchesHost(host, site);})) siblings.add(host);
+      }
+    }));
+    return {"tabs": excluded.filter(Number.isInteger), "siblings": Array.from(siblings), "desktop": Array.from(desktop)};
+  },
+  "excludedTabs": null,
+  "isDocumentNavigation": function (changeInfo, tab) {
+    if (!changeInfo) return false;
+    if (changeInfo.status === "loading") return true;
+    return Boolean(changeInfo.url && (!tab || tab.status !== "complete"));
+  },
+  "onEnabledNavigation": function (tab, changeInfo) {
+    if (!app.backgroundWorker || !tab || !config.sites.length) return;
+    if (!core.isDocumentNavigation(changeInfo, tab)) return;
+    if (!core.isEnabled(tab.url)) return;
+    if (core.excludedTabs && !core.excludedTabs.includes(tab.id)) return;
+    return core.serial(async function () {
+      if (!core.isEnabled(tab.url)) return;
+      if (core.excludedTabs && !core.excludedTabs.includes(tab.id)) return;
+      core.excludedTabs = await app.netrequest.includeTab(tab.id);
+    });
   },
   /* push the current settings to scripts, rules, toolbar icons and the options page */
   "apply": async function () {
@@ -511,7 +610,10 @@ var core = {
   "action": {
     "content": {
       "checkTopFrame": function (_data, sender) {
-        const tabUrl = sender && sender.tab && sender.tab.url;
+        let tabUrl = sender && sender.tab && sender.tab.url;
+        if (typeof tabUrl === "string" && tabUrl.startsWith("blob:")) {
+          tabUrl = tabUrl.slice(5);
+        }
         const enabled = Boolean(tabUrl && core.isEnabled(tabUrl));
         return {"enabled": enabled, "useragent": enabled ? config.useragent : ""};
       }
@@ -523,8 +625,17 @@ var core = {
       },
       "bypassCache": function (e) {
         return core.serial(async function () {
-          if (!e || typeof e.bypassCache !== "boolean") return;
-          await config.setBypassCache(e.bypassCache);
+          if (!e || typeof e.bypassCache !== "boolean") return {"ok": false, "bypassCache": config.bypassCache};
+          try {
+            await config.setBypassCache(e.bypassCache);
+          } catch (err) {
+            return {"ok": false, "bypassCache": config.bypassCache};
+          }
+          app.options.send("settings", {
+            "bypassCache": config.bypassCache,
+            "useragent": config.useragent
+          });
+          return {"ok": true, "bypassCache": config.bypassCache};
         });
       },
       "useragent": function (e) {
@@ -582,15 +693,15 @@ var core = {
       "removeSite": function (e) {
         return core.serial(async function () {
           const target = e ? core.normalizeHostname(e.site) : "";
-          if (!target) return;
+          if (!target) return {"ok": false};
           const sites = config.sites;
           const nextSites = sites.filter(function (site) {
             return core.normalizeHostname(site) !== target;
           });
-          if (nextSites.length === sites.length) return;
-          if (await core.commitSites(nextSites)) {
-            await core.clearSiteStorage(target);
-          }
+          if (nextSites.length === sites.length) return {"ok": false};
+          if (!(await core.commitSites(nextSites))) return {"ok": false};
+          await core.clearSiteStorage(target);
+          return {"ok": true};
         });
       }
     },
@@ -614,7 +725,9 @@ var core = {
       "updated": function (tabId, changeInfo, tab) {
         if (changeInfo && (changeInfo.url || changeInfo.status)) {
           core.action.tabs.updateIcon(tab);
-          return core.ensureSynced().catch(function (e) {console.error(e);});
+          const nav = core.onEnabledNavigation(tab, changeInfo);
+          const sync = core.ensureSynced();
+          return nav ? Promise.all([nav, sync]) : sync;
         }
       },
       "replaced": function (addedTabId) {

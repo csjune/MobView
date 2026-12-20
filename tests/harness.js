@@ -182,6 +182,7 @@ function createChrome({
       storage: structuredClone(storage),
       sessionStorage: structuredClone(sessionStorageData),
       rules: structuredClone(rules),
+      sessionRules: [],
       scripts: structuredClone(scripts),
       scriptingCalls: [],
       executedScripts: [],
@@ -192,6 +193,73 @@ function createChrome({
       storageWriteError: null,
       storageRemoveError: null
     };
+
+  function updateRules(key, {removeRuleIds = [], addRules = []} = {}) {
+    const validResourceTypes = new Set([
+      "main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object",
+      "xmlhttprequest", "ping", "csp_report", "media", "websocket", "webtransport",
+      "webbundle", "other"
+    ]);
+    for (const rule of addRules) {
+      if (!Number.isInteger(rule.id) || rule.id < 1) throw new Error("Invalid rule id");
+      if (rule.priority !== undefined && (!Number.isInteger(rule.priority) || rule.priority < 1)) {
+        throw new Error("Invalid rule priority");
+      }
+      if (rule && rule.action && rule.action.type === "modifyHeaders" && Array.isArray(rule.action.requestHeaders)) {
+        for (const h of rule.action.requestHeaders) {
+          if (h && h.operation === "remove" && "value" in h) {
+            throw new Error("Removed header cannot have a value");
+          }
+          if (h && h.operation === "set") {
+            if (
+              typeof h.value !== "string" ||
+              h.value.length === 0 ||
+              /[^\x20-\x7E]/.test(h.value) ||
+              h.value !== h.value.trim()
+            ) {
+              throw new Error("Invalid header value");
+            }
+          }
+        }
+      }
+      if (rule && rule.condition) {
+        const {domainType, regexFilter, urlFilter} = rule.condition;
+        const ids = rule.condition.tabIds || rule.condition.excludedTabIds;
+        if (ids && (key !== "sessionRules" || !ids.length || !ids.every(Number.isInteger))) {
+          throw new Error("Tab filters require a session rule and valid tab IDs");
+        }
+        if (domainType && !["firstParty", "thirdParty"].includes(domainType)) throw new Error("Invalid domainType");
+        if (regexFilter) {
+          if (urlFilter) throw new Error("Cannot combine regexFilter and urlFilter");
+          new RegExp(regexFilter);
+        }
+        if (rule.condition.resourceTypes && rule.condition.excludedResourceTypes) {
+          throw new Error("Cannot specify both resourceTypes and excludedResourceTypes");
+        }
+        for (const listName of ["resourceTypes", "excludedResourceTypes"]) {
+          if (rule.condition[listName] !== undefined) {
+            if (!Array.isArray(rule.condition[listName]) || !rule.condition[listName].every((t) => validResourceTypes.has(t))) {
+              throw new Error(`Invalid ${listName}`);
+            }
+          }
+        }
+        for (const field of ["requestDomains", "initiatorDomains", "excludedRequestDomains", "excludedInitiatorDomains", "topDomains", "excludedTopDomains"]) {
+          if (rule.condition[field] !== undefined) {
+            if (!Array.isArray(rule.condition[field]) || rule.condition[field].length === 0) {
+              throw new Error(`Empty ${field}`);
+            }
+            for (const d of rule.condition[field]) {
+              validateDomainCondition(d);
+            }
+          }
+        }
+      }
+    }
+    const rules = state[key].filter((rule) => !removeRuleIds.includes(rule.id)).concat(structuredClone(addRules));
+    const ids = rules.map((rule) => rule.id);
+    if (new Set(ids).size !== ids.length) throw new Error("duplicate rule ids");
+    state[key] = rules;
+  }
 
   const chrome = {
     runtime: {
@@ -426,64 +494,12 @@ function createChrome({
     },
     declarativeNetRequest: {
       async getDynamicRules() {return structuredClone(state.rules);},
-      async updateDynamicRules({removeRuleIds = [], addRules = []} = {}) {
-        const validResourceTypes = new Set([
-          "main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object",
-          "xmlhttprequest", "ping", "csp_report", "media", "websocket", "webtransport",
-          "webbundle", "other"
-        ]);
-        for (const rule of addRules) {
-          if (!Number.isInteger(rule.id) || rule.id < 1) throw new Error("Invalid rule id");
-          if (rule.priority !== undefined && (!Number.isInteger(rule.priority) || rule.priority < 1)) {
-            throw new Error("Invalid rule priority");
-          }
-          if (rule && rule.action && rule.action.type === "modifyHeaders" && Array.isArray(rule.action.requestHeaders)) {
-            for (const h of rule.action.requestHeaders) {
-              if (h && h.operation === "remove" && "value" in h) {
-                throw new Error("Removed header cannot have a value");
-              }
-              if (h && h.operation === "set") {
-                if (
-                  typeof h.value !== "string" ||
-                  h.value.length === 0 ||
-                  /[^\x20-\x7E]/.test(h.value) ||
-                  h.value !== h.value.trim()
-                ) {
-                  throw new Error("Invalid header value");
-                }
-              }
-            }
-          }
-          if (rule && rule.condition) {
-            if (rule.condition.resourceTypes && rule.condition.excludedResourceTypes) {
-              throw new Error("Cannot specify both resourceTypes and excludedResourceTypes");
-            }
-            for (const listName of ["resourceTypes", "excludedResourceTypes"]) {
-              if (rule.condition[listName] !== undefined) {
-                if (!Array.isArray(rule.condition[listName]) || !rule.condition[listName].every((t) => validResourceTypes.has(t))) {
-                  throw new Error(`Invalid ${listName}`);
-                }
-              }
-            }
-            for (const field of ["requestDomains", "initiatorDomains", "excludedRequestDomains", "excludedInitiatorDomains"]) {
-              if (rule.condition[field] !== undefined) {
-                if (!Array.isArray(rule.condition[field]) || rule.condition[field].length === 0) {
-                  throw new Error(`Empty ${field}`);
-                }
-                for (const d of rule.condition[field]) {
-                  validateDomainCondition(d);
-                }
-              }
-            }
-          }
-        }
-        const rules = state.rules.filter((rule) => !removeRuleIds.includes(rule.id)).concat(structuredClone(addRules));
-        const ids = rules.map((rule) => rule.id);
-        if (new Set(ids).size !== ids.length) throw new Error("duplicate rule ids");
-        state.rules = rules;
-      }
+      async updateDynamicRules(update) {updateRules("rules", update);},
+      async getSessionRules() {return structuredClone(state.sessionRules);},
+      async updateSessionRules(update) {updateRules("sessionRules", update);}
     },
     tabs: {
+      TAB_ID_NONE: -1,
       onActivated: event(),
       onUpdated: event(),
       onReplaced: event(),
@@ -542,8 +558,9 @@ function runBackgroundContext({chrome, dir = SRC, worker = false} = {}) {
 }
 
 /* runs the background scripts listed in the manifest */
-function loadBackground({tabs = [], storage = {}, sessionStorageData = {}, dir = SRC, worker = false} = {}) {
+function loadBackground({tabs = [], storage = {}, sessionStorageData = {}, dir = SRC, worker = false, topDomains = false} = {}) {
   const {chrome, state} = createChrome({tabs, storage, sessionStorageData, dir});
+  if (topDomains) chrome.declarativeNetRequest.RuleConditionKeys = {TOP_DOMAINS: "topDomains"};
   const context = runBackgroundContext({chrome, dir, worker});
   return {chrome, state, context};
 }
@@ -559,6 +576,8 @@ function createWindow({
   isSubframe = false,
   sameOriginTop = true,
   topHostname = null,
+  topOrigin = null,
+  topLocationOrigin = null,
   ancestorOrigins = null,
   referrer = "",
   hostname = "naver.com",
@@ -651,17 +670,22 @@ function createWindow({
   } else {
     let top;
     if (sameOriginTop) {
-      const resolvedTop = topHostname || hostname;
+      const resolvedTop = topHostname !== null ? topHostname : hostname;
+      const defaultOrigin = resolvedTop ? "https://" + resolvedTop : "null";
       top = {
+        origin: topOrigin !== null ? topOrigin : defaultOrigin,
         location: {
           hostname: resolvedTop,
-          href: "https://" + resolvedTop + "/"
+          origin: topLocationOrigin !== null ? topLocationOrigin : defaultOrigin,
+          href: resolvedTop ? "https://" + resolvedTop + "/" : "about:blank"
         }
       };
     } else {
       top = {
+        get origin() {throw new Error("SecurityError");},
         location: {
           get hostname() {throw new Error("SecurityError");},
+          get origin() {throw new Error("SecurityError");},
           get href() {throw new Error("SecurityError");}
         }
       };
@@ -814,6 +838,7 @@ function runContentScript(script, {
   location,
   document,
   sender,
+  context: existingContext,
   dir = SRC
 }) {
   if (window && typeof window === "object") {
@@ -822,26 +847,92 @@ function runContentScript(script, {
     window.localStorage = localStorage;
   }
   const contentChrome = script.world === "MAIN" ? undefined : (sender ? makeContentChrome(chrome, sender) : chrome);
-  const contextGlobals = {
-    chrome: contentChrome,
-    navigator,
-    sessionStorage,
-    localStorage,
-    window,
-    isSecureContext: window && typeof window.isSecureContext === "boolean" ? window.isSecureContext : true,
-    location: location || (window && window.location),
-    document: document || (window && window.document),
-    Event: (window && window.Event) || undefined,
-    CustomEvent: (window && window.CustomEvent) || undefined,
-    URL
-  };
-  if (Navigator !== undefined) contextGlobals.Navigator = Navigator;
-  if (NavigatorUAData !== undefined) contextGlobals.NavigatorUAData = NavigatorUAData;
-  const context = vm.createContext(contextGlobals);
+  const context = existingContext || (() => {
+    const contextGlobals = {
+      chrome: contentChrome,
+      navigator,
+      sessionStorage,
+      localStorage,
+      window,
+      isSecureContext: window && typeof window.isSecureContext === "boolean" ? window.isSecureContext : true,
+      location: location || (window && window.location),
+      document: document || (window && window.document),
+      Event: (window && window.Event) || undefined,
+      CustomEvent: (window && window.CustomEvent) || undefined,
+      URL
+    };
+    if (Navigator !== undefined) contextGlobals.Navigator = Navigator;
+    if (NavigatorUAData !== undefined) contextGlobals.NavigatorUAData = NavigatorUAData;
+    return vm.createContext(contextGlobals);
+  })();
   for (const file of script.js) {
     vm.runInContext(read(file, dir), context, {filename: file});
   }
   return context;
+}
+
+/* Return effective modifyHeaders rules, including any inherited allowAllRequests guard. */
+function matchDnrRules(rules, {url, initiatorUrl = "", resourceType = "main_frame", tabId = -1, ancestors = []}) {
+  const domainMatches = (hostname, domain) => {
+    const host = String(hostname || "").toLowerCase().replace(/\.+$/, "");
+    const target = String(domain || "").toLowerCase().replace(/\.+$/, "");
+    return Boolean(host && target) && (host === target || host.endsWith("." + target));
+  };
+  const matchesUrlFilter = (targetUrl, filter, caseSensitive) => {
+    const hay = caseSensitive ? targetUrl : targetUrl.toLowerCase();
+    const raw = caseSensitive ? filter : filter.toLowerCase();
+    let pattern = "";
+    let i = 0;
+    if (raw.startsWith("||")) {
+      pattern += "^[a-z][a-z0-9+.-]*://(?:[^/]+\\.)?";
+      i = 2;
+    } else if (raw.startsWith("|")) {
+      pattern += "^";
+      i = 1;
+    }
+    const endsAnchor = raw.endsWith("|") && raw.length > i;
+    const end = endsAnchor ? raw.length - 1 : raw.length;
+    for (; i < end; i += 1) {
+      const ch = raw[i];
+      if (ch === "*") pattern += ".*";
+      else if (ch === "^") pattern += "(?:[^a-zA-Z0-9_.\\-%]|$)";
+      else pattern += ch.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+    }
+    if (endsAnchor) pattern += "$";
+    return new RegExp(pattern).test(hay);
+  };
+  const initHost = initiatorUrl ? hostnameFromUrl(initiatorUrl) : "";
+  const topHost = resourceType === "main_frame" ? hostnameFromUrl(url) : hostnameFromUrl(ancestors[0] || initiatorUrl);
+  const matches = (rule, target, type) => {
+    const reqHost = hostnameFromUrl(target);
+    const cond = rule.condition || {};
+    if (cond.excludedTabIds?.includes(tabId)) return false;
+    if (cond.tabIds && !cond.tabIds.includes(tabId)) return false;
+    if (cond.topDomains && !cond.topDomains.some((d) => domainMatches(topHost, d))) return false;
+    if (cond.excludedTopDomains?.some((d) => domainMatches(topHost, d))) return false;
+    /* MobView uses domainType only when a single-label host is on one side.
+       Browsers fall back to comparing hosts if no registrable parent exists. */
+    if (cond.domainType && (cond.domainType === "firstParty") !== Boolean(initHost && initHost === reqHost)) return false;
+    if (cond.resourceTypes && !cond.resourceTypes.includes(type)) return false;
+    if (cond.excludedResourceTypes && cond.excludedResourceTypes.includes(type)) return false;
+    if (cond.urlFilter && !matchesUrlFilter(target, cond.urlFilter, Boolean(cond.isUrlFilterCaseSensitive))) return false;
+    if (cond.regexFilter && !new RegExp(cond.regexFilter, cond.isUrlFilterCaseSensitive ? "" : "i").test(target)) return false;
+    if (cond.requestDomains && !cond.requestDomains.some((d) => domainMatches(reqHost, d))) return false;
+    if (cond.excludedRequestDomains && cond.excludedRequestDomains.some((d) => domainMatches(reqHost, d))) return false;
+    if (cond.initiatorDomains && !cond.initiatorDomains.some((d) => domainMatches(initHost, d))) return false;
+    if (cond.excludedInitiatorDomains && cond.excludedInitiatorDomains.some((d) => domainMatches(initHost, d))) return false;
+    return true;
+  };
+  const parents = [...ancestors, initiatorUrl].filter(Boolean);
+  let allowed = 0;
+  for (const rule of rules) {
+    if (rule.action.type !== "allowAllRequests" && rule.action.type !== "allow") continue;
+    if (matches(rule, url, resourceType) ||
+        (rule.action.type === "allowAllRequests" && parents.some((parent) => matches(rule, parent, "sub_frame")))) {
+      allowed = Math.max(allowed, rule.priority);
+    }
+  }
+  return rules.filter((rule) => rule.action.type === "modifyHeaders" && rule.priority > allowed && matches(rule, url, resourceType));
 }
 
 /* lets queued promises and storage callbacks settle */
@@ -855,6 +946,7 @@ module.exports = {
   loadBackground,
   reloadBackground,
   runContentScript,
+  matchDnrRules,
   fakeStorage,
   fakeLocalStorage: fakeStorage,
   createWindow,
